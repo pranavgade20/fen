@@ -11,7 +11,8 @@ The current agent VM has:
 
 The bare remote rejects branch deletion and non-fast-forward pushes. Pushing
 updates the Git remote; pull in the development checkout when you are ready.
-There are no deployment hooks.
+There are no deployment hooks. The checkout has its own Git object files
+instead of hard links to the bare remote's objects.
 
 ## From your computer
 
@@ -107,5 +108,5 @@ git --git-dir="$HOME/repos/fen.git" config receive.denyDeletes true
 Push `main` from your source checkout, then on that host:
 
 ```sh
-git clone ~/repos/fen.git ~/projects/fen
+git clone --no-hardlinks ~/repos/fen.git ~/projects/fen
 ```
