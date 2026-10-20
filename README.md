@@ -180,6 +180,10 @@ There is no dashboard or AI monitor yet. The log schema, run IDs and policy file
 
 ## Development and verification
 
+The Git workflow for pushing to the host and developing there is documented in
+[docs/development.md](docs/development.md). The development checkout is separate
+from the installed runtime so editing source does not change active services.
+
 ```sh
 python3 -m unittest discover -s tests -p test_controller.py -v
 

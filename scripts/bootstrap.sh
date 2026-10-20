@@ -8,7 +8,7 @@ test "$#" -ge 1 || { echo 'Usage: bootstrap.sh USER [fen init flags]' >&2; exit 
 FEN_OPERATOR=$1
 shift
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose nftables openssl ca-certificates python3 sudo
+DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose nftables openssl ca-certificates python3 sudo git
 # A fresh Hetzner Debian machine commonly starts with root only.
 if ! id "$FEN_OPERATOR" >/dev/null 2>&1; then
     useradd --create-home --uid 1000 --shell /bin/bash "$FEN_OPERATOR"
