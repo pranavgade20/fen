@@ -37,7 +37,7 @@ try:
             ["python3", "-I", str(root / "scripts/fen.py"), "run", "--workspace", str(workspace),
              tool, "--", "--fen-shell", "-c", "python3 /workspace/probe.py"],
             stdin=subprocess.DEVNULL, stdout=logs[tool], stderr=logs[tool])
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + 240
     while not all((workspace / (tool + ".ready")).exists() for tool in processes):
         if any(p.poll() is not None for p in processes.values()):
             raise RuntimeError("A sandbox probe exited early")
@@ -50,9 +50,11 @@ try:
     for tool, record in records.items():
         name = registry[record["run_id"]]["agent_container"]
         container = json.loads(subprocess.check_output(["docker", "inspect", name]))[0]
-        assert container["HostConfig"]["ReadonlyRootfs"]
+        assert not container["HostConfig"]["ReadonlyRootfs"]
         assert container["HostConfig"]["CapDrop"] == ["ALL"]
-        assert "no-new-privileges:true" in container["HostConfig"]["SecurityOpt"]
+        capabilities = {cap.removeprefix("CAP_") for cap in container["HostConfig"]["CapAdd"]}
+        assert {"SETUID", "SETGID", "CHOWN"}.issubset(capabilities)
+        assert not {"NET_ADMIN", "NET_RAW", "SYS_ADMIN"}.intersection(capabilities)
         assert set(container["NetworkSettings"]["Networks"]) == {"mcp"}
         assert container["NetworkSettings"]["Networks"]["mcp"]["IPAddress"] == registry[record["run_id"]]["agent_ip"]
         expected = ".codex-docker" if tool == "codex" else ".claude-docker"
@@ -79,10 +81,15 @@ try:
         fen("run", "--workspace", str(workspace), tool, "--", "--version")
         directory = ".codex-docker" if tool == "codex" else ".claude-docker"
         assert (Path(cfg["home"]) / directory / "fen-validation-marker").read_text() == records[tool]["run_id"]
+        # A fresh run loses system/package changes while bind-mounted files survive.
+        fen("run", "--workspace", str(workspace), tool, "--fen-shell", "-c",
+            "test ! -e /fen-write-test && ! command -v hello && "
+            f"test -s /workspace/{tool}.persistent-marker")
     # Claude's variadic --mcp-config option must not consume the subcommand.
     fen("run", "--workspace", str(workspace), "claude", "auth", "--help", stdout=subprocess.DEVNULL)
-    print("PASS: parallel disposable runs, exact login mounts, enforced egress, isolated browsers, "
-          "screenshots, audit attribution/redaction, policy blocking, cleanup, and native CLI entrypoints")
+    print("PASS: writable disposable roots, sudo and package installs, persistent bind mounts, "
+          "root egress restrictions, parallel browsers, screenshots, audit attribution/redaction, "
+          "policy blocking, cleanup, and native CLI entrypoints")
 finally:
     for process in processes.values():
         if process.poll() is None:

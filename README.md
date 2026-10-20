@@ -10,6 +10,17 @@ fen run claude
 
 Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser, and removes both containers on exit. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
 
+Agents have a writable container filesystem and passwordless `sudo`. They can
+install packages, edit system files and start processes inside the container.
+The writable layer—including `/usr`, `/etc`, `/root`, `/tmp`, and ordinary home
+files—is discarded when the run ends. It uses Docker's disk storage, not a
+size-limited RAM filesystem.
+
+**Bind mounts persist.** Changes to `/workspace`, CLI login directories and the
+Codex npm cache below modify the host files directly, including when made with
+`sudo`. Browser artifacts and audit logs also persist outside the disposable
+container.
+
 | Host path | Container path |
 | --- | --- |
 | `~/.codex-docker` | `/home/codex/.codex` |
@@ -63,6 +74,19 @@ fen run codex --fen-shell
 
 `--fen-shell` opens a shell inside the same enforced container. CLI permission prompts and their nested sandboxes are disabled because Docker and the host firewall provide the boundary. The workspace is writable.
 
+For example, inside that shell:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y jq
+sudo bash
+```
+
+The CLI starts as UID 1000 for native Claude/Codex compatibility and normal
+project-file ownership. `sudo` grants root inside the container without a
+password. Proxy settings and certificate trust are preserved for root commands;
+APT also has explicit proxy configuration.
+
 The narrow sudoers entry permits the operator to launch runs and view status. Administrative commands require sudo. Do not add agents to the Docker group. For a fresh operator account without general sudo access, execute administrative commands from your original SSH admin account.
 
 ## Network boundary
@@ -85,7 +109,8 @@ flowchart LR
 * Agents reach gateway ports 8080/8081. Only the gateway reaches the browser and credential services. Nothing is published to a host port.
 * HTTPS is intercepted using a local CA. Agents receive its **public certificate**; only the gateway receives its signing key. Applications with certificate pinning or no HTTP proxy support fail instead of bypassing inspection.
 * The gateway validates upstream certificates, rejects unknown clients, associates source IPs with runs, and authenticates MCP calls with temporary per-run tokens. Browser containers cannot call credential-bearing MCP routes.
-* Non-root users, dropped capabilities, `no-new-privileges`, read-only roots, resource limits and temporary home directories constrain all containers. Agents receive no Docker socket or host administrator files.
+* Agents have disposable writable roots and passwordless sudo, with a bounded set of filesystem/user-management capabilities. They receive no network-administration, raw-socket or general system-administration capabilities, host devices, Docker socket, or host administrator files. Docker's default seccomp/AppArmor confinement and resource limits remain in effect.
+* The gateway, browsers and credential services retain non-root users, dropped capabilities, `no-new-privileges` and read-only roots.
 
 The firewall loads before Docker at boot. Reloads replace Fen's own nftables tables atomically and do not flush unrelated rules. `fen run` refuses to start without the firewall tables and a healthy gateway. A failed gateway or audit write prevents onward requests. Host root remains trusted and can change these controls.
 
@@ -165,7 +190,7 @@ sudo docker run --rm --network none --entrypoint python \
 sudo python3 /opt/fen/tests/integration.py
 ```
 
-The integration test creates two disposable runs, uses example.com, tests forbidden network paths, takes independent screenshots, verifies shared login mounts, blocks one run while the other continues, and checks cleanup and logs. It does not log in to or purchase inference from either provider.
+The integration test creates two disposable runs, installs a package using sudo through the audited proxy, tests forbidden network paths as both the normal user and container root, takes independent screenshots, verifies shared login mounts, blocks one run while the other continues, and checks cleanup and logs. Fresh runs must lose system/package changes while retaining project and login files. It does not log in to or purchase inference from either provider.
 
 To update: deploy this repository again, or run `sudo fen build && sudo fen up` after updating `/opt/fen`. Existing disposable runs retain their images until exit. Use `fen gc` after a killed launcher or host crash. Artifacts are preserved. Back up private state and CLI login directories separately from the repository; a new host needs new native logins or an explicit credential migration.
 

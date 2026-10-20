@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -84,17 +85,34 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
     except OSError:
         pass
 assert not Path("/var/run/docker.sock").exists()
+subprocess.run(["sudo", "-n", "python3", "-c",
+                "from pathlib import Path; Path('/fen-write-test').write_text('temporary')"], check=True)
+assert Path("/fen-write-test").read_text() == "temporary"
+# Root inside the container still cannot change the enforced network boundary.
+root_probe = """
+import socket
 try:
-    Path("/fen-write-test").write_text("bad")
-    raise AssertionError("Root filesystem is writable")
+    socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
+    raise AssertionError('Root has raw-socket access')
 except PermissionError:
     pass
-except OSError as error:
-    assert error.errno == 30, error
+for host, port in [('1.1.1.1', 443), ('%s.1', 22), ('%s.3', 8443)]:
+    try:
+        socket.create_connection((host, port), timeout=1).close()
+        raise AssertionError('Root bypassed egress policy')
+    except OSError:
+        pass
+""" % (prefix, prefix)
+subprocess.run(["sudo", "-n", "python3", "-c", root_probe], check=True)
+subprocess.run(["sudo", "-n", "apt-get", "update", "-qq"], check=True)
+subprocess.run(["sudo", "-n", "apt-get", "install", "-y", "--no-install-recommends", "hello"],
+               check=True, stdout=subprocess.DEVNULL)
+subprocess.run(["hello"], check=True, stdout=subprocess.DEVNULL)
 
 home = Path.home()
 login = home / (".codex" if tool == "codex" else ".claude")
 (login / "fen-validation-marker").write_text(os.environ["FEN_RUN_ID"])
+Path("/workspace/" + tool + ".persistent-marker").write_text(os.environ["FEN_RUN_ID"])
 mcp("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                    "clientInfo": {"name": "fen-test", "version": "1"}})
 mcp("tools/call", {"name": "browser_navigate", "arguments": {"url": "https://example.com"}})

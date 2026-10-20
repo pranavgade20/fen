@@ -14,9 +14,15 @@ Passing checks:
 * Successful HTTPS through the MITM proxy. Direct public TCP and UDP DNS,
   host SSH, direct credential-service access, direct browser access, metadata
   endpoints and the configured hypervisor public IP were inaccessible.
-* Read-only root and artifact mounts, non-root user, dropped capabilities,
-  `no-new-privileges`, no Docker socket, and only the internal `mcp` network
-  attached to agents.
+* Writable agent root filesystems with passwordless sudo. Agents could install
+  a package through the audited proxy and write system files; both changes
+  disappeared in a fresh run. Project and login files survived.
+* Root inside an agent could not open raw sockets, reach the host or credential
+  services directly, or bypass the proxy for internet access. The agent
+  capability set excludes `NET_ADMIN`, `NET_RAW` and `SYS_ADMIN`.
+* Read-only artifact mounts, no Docker socket and only the internal `mcp`
+  network attached to agents. Browsers, the gateway and credential services
+  keep read-only roots, dropped capabilities and `no-new-privileges`.
 * Screenshots produced through Playwright were readable by the corresponding
   agent. Shared CLI login-directory files survived container replacement.
 * Audit events identified agent and browser traffic by run and redacted a
