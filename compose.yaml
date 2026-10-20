@@ -1,0 +1,235 @@
+name: fen
+
+x-proxy: &proxy
+  HTTP_PROXY: http://gateway:8080
+  HTTPS_PROXY: http://gateway:8080
+  http_proxy: http://gateway:8080
+  https_proxy: http://gateway:8080
+  NO_PROXY: localhost,127.0.0.1,gateway
+  no_proxy: localhost,127.0.0.1,gateway
+  NODE_USE_ENV_PROXY: "1"
+  NODE_EXTRA_CA_CERTS: /trust/ca.pem
+  SSL_CERT_FILE: /trust/bundle.pem
+  REQUESTS_CA_BUNDLE: /trust/bundle.pem
+  CURL_CA_BUNDLE: /trust/bundle.pem
+  GIT_SSL_CAINFO: /trust/bundle.pem
+
+x-restricted: &restricted
+  init: true
+  user: "1000:1000"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 512
+  tmpfs: ["/tmp:rw,nosuid,nodev,size=512m,mode=1777"]
+  sysctls:
+    net.ipv6.conf.all.disable_ipv6: "1"
+  dns: [127.0.0.1]
+  extra_hosts:
+    gateway: ${FEN_PREFIX:-172.30.90}.2
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+services:
+  gateway:
+    <<: *restricted
+    image: fen-gateway:local
+    build: ./gateway
+    restart: unless-stopped
+    environment:
+      FEN_POLICY: /control/policy.json
+    dns: [1.1.1.1, 9.9.9.9]
+    networks:
+      mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.2"}
+      egress: {ipv4_address: "${FEN_EGRESS_PREFIX:-172.30.91}.2"}
+    volumes:
+      - ${FEN_STATE:-/var/lib/fen}/config:/config:ro
+      - ${FEN_STATE:-/var/lib/fen}/secrets:/secrets:ro
+      - ${FEN_STATE:-/var/lib/fen}/ca:/ca
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_STATE:-/var/lib/fen}/events:/logs
+      - ${FEN_STATE:-/var/lib/fen}/control:/control:ro
+    mem_limit: 2g
+    cpus: 2
+    healthcheck:
+      test: [CMD, python, /app/health.py]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  gmail:
+    <<: *restricted
+    profiles: [google]
+    image: fen-gmail:local
+    build: {context: ./vendor/gsuite-mcp, dockerfile: ../../images/gsuite.Dockerfile}
+    restart: unless-stopped
+    networks:
+      mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.3"}
+    environment:
+      <<: *proxy
+      GSUITE_MCP_TRANSPORT: https
+      GSUITE_MCP_HOST: 0.0.0.0
+      GSUITE_MCP_PORT: "8443"
+      GSUITE_MCP_TLS_CERT_FILE: /tls/server.crt
+      GSUITE_MCP_TLS_KEY_FILE: /tls/server.key
+      GSUITE_MCP_BEARER_TOKEN_FILE: /auth/mcp-key
+      GMAIL_MCP_CONFIG_DIR: /credentials/google
+      GMAIL_ENABLE_WRITE: "true"
+      GMAIL_ENABLE_SEND: "false"
+      DOCS_ENABLE_WRITE: "true"
+      SHEETS_ENABLE_WRITE: "true"
+      CALENDAR_ENABLE_WRITE: "false"
+    volumes:
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/gmail/tls:/tls:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/gmail/google:/credentials/google
+      - ${FEN_STATE:-/var/lib/fen}/secrets/gmail-mcp-key:/auth/mcp-key:ro
+    mem_limit: 1g
+    cpus: 1
+    healthcheck:
+      test: [CMD, node, -e, "require('https').get('https://127.0.0.1:8443/mcp',{servername:'gmail',ca:require('fs').readFileSync('/trust/ca.pem')},r=>process.exit(r.statusCode===401?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  missive:
+    <<: *restricted
+    profiles: [missive]
+    image: fen-missive:local
+    build: {context: ./vendor/missive-mcp, dockerfile: ../../images/missive.Dockerfile}
+    restart: unless-stopped
+    networks:
+      mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.4"}
+    environment:
+      <<: *proxy
+      MISSIVE_TOKEN_FILE: /credentials/token
+      MISSIVE_ENABLE_DRAFTS: "true"
+      MISSIVE_ENABLE_SEND: "false"
+    volumes:
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/missive/tls:/tls:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/missive/credentials:/credentials:ro
+      - ${FEN_STATE:-/var/lib/fen}/secrets/missive-mcp-key:/auth/mcp-key:ro
+    mem_limit: 1g
+    cpus: 1
+    healthcheck:
+      test: [CMD, node, -e, "require('https').get('https://127.0.0.1:8443/mcp',{servername:'missive',ca:require('fs').readFileSync('/trust/ca.pem')},r=>process.exit(r.statusCode===401?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # fen run allocates a fresh run ID, fixed addresses, and temporary mounts,
+  # then executes `docker compose run --rm` using these service definitions.
+  codex:
+    <<: *restricted
+    profiles: [runs]
+    image: codex-sandbox:fen
+    build:
+      context: ./images
+      dockerfile: agent.Dockerfile
+      args: {AGENT: codex, CLI_VERSION: "0.162.1"}
+    networks:
+      mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
+    environment:
+      <<: *proxy
+      HOME: /home/codex
+      FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+      - /home/codex:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=700
+    volumes:
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.codex-docker
+        target: /home/codex/.codex
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.npm-codex-docker
+        target: /home/codex/.npm
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_WORKSPACE:-.}
+        target: /workspace
+        bind: {create_host_path: false}
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts:ro
+    mem_limit: 4g
+    cpus: 2
+
+  claude:
+    <<: *restricted
+    profiles: [runs]
+    image: claude-sandbox:fen
+    build:
+      context: ./images
+      dockerfile: agent.Dockerfile
+      args: {AGENT: claude, CLI_VERSION: "2.1.296"}
+    networks:
+      mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
+    environment:
+      <<: *proxy
+      HOME: /home/claude
+      FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+      - /home/claude:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=700
+    volumes:
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.claude-docker.json
+        target: /home/claude/.claude.json
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.claude-docker
+        target: /home/claude/.claude
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_WORKSPACE:-.}
+        target: /workspace
+        bind: {create_host_path: false}
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts:ro
+    mem_limit: 4g
+    cpus: 2
+
+  browser:
+    <<: *restricted
+    profiles: [runs]
+    image: fen-browser:local
+    build: {context: ./images, dockerfile: browser.Dockerfile}
+    networks:
+      mcp: {ipv4_address: "${FEN_BROWSER_IP:-172.30.90.128}"}
+    environment:
+      <<: *proxy
+      HOME: /home/node
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+      - /home/node:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=700
+    volumes:
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts
+    mem_limit: 2g
+    cpus: 1
+    shm_size: 512m
+    healthcheck:
+      test: [CMD, node, -e, "require('http').get('http://127.0.0.1:8931/mcp',r=>process.exit(r.statusCode<500?0:1)).on('error',()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+networks:
+  mcp:
+    name: mcp
+    internal: true
+    driver: bridge
+    driver_opts: {com.docker.network.bridge.name: br-fen}
+    ipam:
+      config: [{subnet: "${FEN_PREFIX:-172.30.90}.0/24"}]
+  egress:
+    name: fen_egress
+    driver: bridge
+    driver_opts: {com.docker.network.bridge.name: br-fen-out}
+    ipam:
+      config: [{subnet: "${FEN_EGRESS_PREFIX:-172.30.91}.0/24"}]

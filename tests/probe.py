@@ -1,0 +1,118 @@
+"""Run only inside a disposable test sandbox, from integration.py."""
+import json
+import ipaddress
+import os
+from pathlib import Path
+import socket
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.request
+
+tool = os.environ["FEN_AGENT"]
+probe_config = json.loads(Path("/workspace/probe-config.json").read_text())
+prefix = probe_config["prefix"]
+token = json.loads(Path("/run/fen/client.json").read_text())["token"]
+tls = ssl.create_default_context(cafile="/trust/bundle.pem")
+opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=tls))
+
+
+def get(url):
+    try:
+        with opener.open(url, timeout=20) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+    except urllib.error.URLError as error:
+        if str(error.reason).startswith("Tunnel connection failed: 403 "):
+            return 403, b""
+        raise
+
+
+def blocked(ip, port):
+    try:
+        with socket.create_connection((ip, port), timeout=1):
+            return False
+    except OSError:
+        return True
+
+
+session = None
+sequence = 0
+
+
+def mcp(method, params=None):
+    global session, sequence
+    sequence += 1
+    body = {"jsonrpc": "2.0", "id": sequence, "method": method, "params": params or {}}
+    headers = {"X-Agent-Key": token, "Content-Type": "application/json",
+               "Accept": "application/json, text/event-stream"}
+    if session:
+        headers["Mcp-Session-Id"] = session
+    req = urllib.request.Request("http://gateway:8081/mcp/playwright",
+                                 json.dumps(body).encode(), headers)
+    with opener.open(req, timeout=60) as response:
+        session = response.headers.get("Mcp-Session-Id") or session
+        data = response.read().decode()
+        if data.startswith("event:") or data.startswith("data:"):
+            data = next(line[6:] for line in data.splitlines() if line.startswith("data: "))
+        result = json.loads(data)
+    assert "error" not in result, result
+    assert not result.get("result", {}).get("isError"), result
+    return result["result"]
+
+
+assert get("https://example.com/?fen-secret=not-for-logs")[0] == 200
+assert get("http://169.254.169.254/latest/meta-data/")[0] == 403
+for cidr in probe_config["blocked_networks"]:
+    address = ipaddress.ip_network(cidr).network_address
+    if address.is_global:
+        assert get("http://" + str(address) + "/")[0] == 403
+assert blocked("1.1.1.1", 443), "Direct internet escaped"
+assert blocked(prefix + ".1", 22), "Host SSH reachable"
+assert blocked(prefix + ".3", 8443), "Credential MCP reachable directly"
+assert blocked(prefix + ".128", 8931), "Browser reachable directly"
+assert blocked(prefix + ".129", 8931), "Another run's browser reachable directly"
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    udp.settimeout(1)
+    try:
+        udp.sendto(b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+                   b"\x07example\x03com\x00\x00\x01\x00\x01", ("1.1.1.1", 53))
+        udp.recv(1024)
+        raise AssertionError("External UDP DNS reachable")
+    except OSError:
+        pass
+assert not Path("/var/run/docker.sock").exists()
+try:
+    Path("/fen-write-test").write_text("bad")
+    raise AssertionError("Root filesystem is writable")
+except PermissionError:
+    pass
+except OSError as error:
+    assert error.errno == 30, error
+
+home = Path.home()
+login = home / (".codex" if tool == "codex" else ".claude")
+(login / "fen-validation-marker").write_text(os.environ["FEN_RUN_ID"])
+mcp("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                   "clientInfo": {"name": "fen-test", "version": "1"}})
+mcp("tools/call", {"name": "browser_navigate", "arguments": {"url": "https://example.com"}})
+mcp("tools/call", {"name": "browser_take_screenshot", "arguments": {"filename": "fen-test.png"}})
+artifacts = list(Path("/artifacts").rglob("fen-test.png"))
+assert artifacts and artifacts[0].read_bytes().startswith(b"\x89PNG"), "Screenshot not readable in sandbox"
+try:
+    Path("/artifacts/bad-write").write_text("bad")
+    raise AssertionError("Agent artifact mount is writable")
+except OSError:
+    pass
+Path("/workspace/" + tool + ".ready").write_text(json.dumps({
+    "run_id": os.environ["FEN_RUN_ID"], "screenshot": str(artifacts[0]),
+}))
+deadline = time.monotonic() + 180
+while not Path("/workspace/continue").exists():
+    assert time.monotonic() < deadline, "Host test did not continue"
+    time.sleep(0.2)
+status, _ = get("https://example.com/")
+assert status == (403 if tool == "codex" else 200), (tool, status)
+print(json.dumps({"tool": tool, "run_id": os.environ["FEN_RUN_ID"], "status": "passed"}), flush=True)

@@ -1,0 +1,322 @@
+"""Single audited exit for sandbox HTTP(S), inference, and MCP traffic.
+
+The kernel firewall is the enforcement boundary. This addon adds identity,
+credential injection, destination checks, and metadata-only audit logs.
+"""
+import asyncio
+import hmac
+import functools
+import inspect
+import ipaddress
+import json
+import logging
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import re
+import socket
+import time
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+
+from mitmproxy import http
+
+SENSITIVE = re.compile(r"authorization|cookie|token|secret|password|key|credential|signature", re.I)
+PROVIDERS = {"api.openai.com", "api.anthropic.com"}
+
+
+def fail_closed(method):
+    # mitmproxy normally reports addon exceptions and continues the flow.
+    # A policy/audit exception must instead close the process and its sockets.
+    if inspect.iscoroutinefunction(method):
+        @functools.wraps(method)
+        async def guarded(*args, **kwargs):
+            try:
+                return await method(*args, **kwargs)
+            except Exception:
+                os._exit(70)
+    else:
+        @functools.wraps(method)
+        def guarded(*args, **kwargs):
+            try:
+                return method(*args, **kwargs)
+            except Exception:
+                os._exit(70)
+    return guarded
+
+
+class AuditHandler(logging.Handler):
+    """Daily append-only files: retention is an explicit operator decision."""
+    def emit(self, record):
+        try:
+            day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            with open(f"/logs/{day}.jsonl", "a", encoding="utf-8") as output:
+                output.write(self.format(record) + "\n")
+                output.flush()
+                os.fsync(output.fileno())
+        except Exception:
+            self.handleError(record)
+
+    def handleError(self, record):
+        # No unaudited pass-through if the log volume is full or unwritable.
+        # Docker restarts the gateway; sandboxes have no alternate exit.
+        os._exit(70)
+
+
+def redact_url(value):
+    parts = urlsplit(value)
+    # Query values can contain OAuth codes, signed URLs, search terms, or PII.
+    query = urlencode([(k, "[REDACTED]") for k, _ in parse_qsl(parts.query, keep_blank_values=True)])
+    authority = parts.netloc.rsplit('@',1)[-1]
+    return urlunsplit((parts.scheme, authority, parts.path, query, ""))
+
+
+def redact_headers(headers):
+    return [[k, "[REDACTED]" if SENSITIVE.search(k) else
+             redact_url(v) if k.lower() in {"location", "referer", "content-location"} else v]
+            for k, v in headers.items(multi=True)]
+
+
+class Gateway:
+    def __init__(self, config=None, audit=None):
+        self.config_file = None if config is not None else Path('/config/gateway.json')
+        self.config_mtime = self.config_file.stat().st_mtime_ns if self.config_file else None
+        self.config = config or json.loads(Path("/config/gateway.json").read_text())
+        self.clients = self.config["clients"]
+        self.secrets = Path(os.environ.get("GATEWAY_SECRETS", "/secrets"))
+        self.policy_file = Path(os.environ.get("FEN_POLICY", "/control/policy.json")) if config is None else None
+        self.policy_mtime = None
+        self.policy = {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}
+        self.active = {}
+        self.watcher = None
+        self.refresh_policy()
+        self.audit = audit or logging.getLogger("agent-audit")
+        if audit is None:
+            os.umask(0o077)
+            handler = AuditHandler()
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            self.audit.addHandler(handler)
+            self.audit.setLevel(logging.INFO)
+            self.audit.propagate = False
+
+    def refresh_policy(self):
+        if self.policy_file:
+            mtime = self.policy_file.stat().st_mtime_ns
+            if mtime != self.policy_mtime:
+                policy = json.loads(self.policy_file.read_text())
+                if policy.get("schema_version") != 1 or any(
+                    not isinstance(policy.get(k), list) or
+                    any(not isinstance(x, str) for x in policy[k])
+                    for k in ("blocked_runs", "blocked_hosts")
+                ):
+                    raise ValueError("Invalid monitor policy")
+                self.policy, self.policy_mtime = policy, mtime
+
+    def blocked(self, flow):
+        self.refresh_policy()
+        client = flow.metadata.get("fen_client") or self.client(flow) or {}
+        host = flow.request.host.lower().rstrip(".")
+        return (client.get("run_id") in self.policy["blocked_runs"] or
+                any(host == d or host.endswith("." + d) for d in self.policy["blocked_hosts"]))
+
+    @fail_closed
+    async def watch_policy(self):
+        while True:
+            self.refresh_policy()
+            for flow in list(self.active.values()):
+                if self.blocked(flow) and flow.killable:
+                    self.log(flow, "terminated", reason="monitor policy")
+                    flow.kill()
+                    self.active.pop(flow.id, None)
+            await asyncio.sleep(0.25)
+
+    def running(self):
+        self.watcher = asyncio.create_task(self.watch_policy())
+
+    def done(self):
+        if self.watcher:
+            self.watcher.cancel()
+
+    def secret(self, name):
+        path = self.secrets / name
+        return path.read_text().strip() if path.is_file() else ""
+
+    def client(self, flow):
+        # Adding a sandbox updates this root-owned config atomically. Existing
+        # HTTP/SSE sessions stay connected; no gateway restart is required.
+        if self.config_file:
+            mtime = self.config_file.stat().st_mtime_ns
+            if mtime != self.config_mtime:
+                self.config = json.loads(self.config_file.read_text())
+                self.clients = self.config['clients']
+                self.config_mtime = mtime
+        return self.clients.get(flow.client_conn.peername[0])
+
+    def log(self, flow, event, **extra):
+        client = flow.metadata.get("fen_client") or self.client(flow) or {}
+        record = dict(schema_version=1, time=time.time(), event=event, flow_id=flow.id,
+                      run_id=client.get("run_id"), tool=client.get("tool"),
+                      agent=client.get("name", "unknown"), role=client.get("role"),
+                      source=flow.client_conn.peername[0], **extra)
+        self.audit.info(json.dumps(record, ensure_ascii=True))
+
+    def deny(self, flow, message, status=403):
+        flow.response = http.Response.make(status, json.dumps({"error": message}),
+                                          {"content-type": "application/json", "cache-control": "no-store"})
+        self.log(flow, "denied", reason=message)
+
+    async def public_address(self, host, port):
+        answers = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        addresses = {item[4][0] for item in answers}
+        if not addresses or any(not ipaddress.ip_address(a).is_global or
+            any(ipaddress.ip_address(a) in ipaddress.ip_network(n) for n in self.config.get("blocked_networks", []))
+            for a in addresses):
+            raise ValueError("Non-public destination")
+        return sorted(addresses)[0]
+
+    @fail_closed
+    async def http_connect(self, flow):
+        self.log(flow, 'connect', host=flow.request.host, port=flow.request.port)
+        if self.blocked(flow):
+            self.deny(flow, "Blocked by monitor policy")
+            return
+        if not self.client(flow) or flow.request.port != 443:
+            self.deny(flow, "CONNECT is restricted to registered clients and TLS port 443")
+            return
+        try:
+            await self.public_address(flow.request.host, flow.request.port)
+        except (ValueError, OSError):
+            self.deny(flow, "CONNECT destination denied")
+
+    @fail_closed
+    def tcp_start(self, flow):
+        self.log(flow, 'denied', reason='Raw TCP tunnels are disabled')
+        flow.kill()
+
+    @fail_closed
+    async def requestheaders(self, flow):
+        client = self.client(flow)
+        if client:
+            flow.metadata["fen_client"] = dict(client)
+        api = flow.client_conn.sockname[1] == 8081
+        lane = ('mcp' if flow.request.path.startswith('/mcp/') else 'inference') if api else (
+            "inference" if flow.request.host in PROVIDERS or (flow.request.host == "chatgpt.com" and flow.request.path.startswith("/backend-api/")) else "network")
+        url = 'http://gateway:8081' + flow.request.path if api else flow.request.url
+        self.log(flow, "request", lane=lane, method=flow.request.method, url=redact_url(url),
+                 headers=redact_headers(flow.request.headers))
+        flow.metadata["fen_url"] = redact_url(url)
+        if not client:
+            self.deny(flow, "Unknown client")
+            return
+        if self.blocked(flow):
+            self.deny(flow, "Blocked by monitor policy")
+            return
+        req = flow.request
+        internal = False
+        if api:
+            if req.headers.get("origin"):
+                self.deny(flow, "Browser origins are not accepted by this API")
+                return
+            if client["role"] != "agent":
+                self.deny(flow, "API access is restricted to agents")
+                return
+            token = self.secret("agents/" + client["name"])
+            supplied = req.headers.get("x-agent-key", "") or req.headers.get("authorization", "").removeprefix("Bearer ") or req.headers.get("x-api-key", "")
+            if not token or not hmac.compare_digest(supplied, token):
+                self.deny(flow, "Invalid agent key", 401)
+                return
+            for key in ("authorization", "x-api-key", "x-agent-key", "cookie", "proxy-authorization"):
+                req.headers.pop(key, None)
+            path = urlsplit(req.path).path
+            if path == "/health":
+                flow.response = http.Response.make(200, b'{"status":"ok"}', {"content-type":"application/json"})
+                return
+            if path.startswith("/openai/v1/") or path.startswith("/anthropic/v1/"):
+                provider = path.split("/")[1]
+                key = self.secret(provider + "-key")
+                if not key:
+                    self.deny(flow, provider + " API key is not configured", 503)
+                    return
+                req.path = req.path[len(provider)+1:]
+                req.host = "api.openai.com" if provider == "openai" else "api.anthropic.com"
+                req.port, req.scheme = 443, "https"
+                req.headers["authorization" if provider == "openai" else "x-api-key"] = ("Bearer " if provider == "openai" else "") + key
+            elif path.startswith("/mcp/"):
+                name = path[len("/mcp/"):]
+                if name not in client.get("mcps", []):
+                    self.deny(flow, "MCP is not granted to this agent")
+                    return
+                route = self.config["mcps"].get(name)
+                if name == "playwright":
+                    route = {"host": client["browser_ip"], "port": 8931, "scheme": "http", "path": "/mcp", "internal": True}
+                if not route:
+                    self.deny(flow, "Unknown MCP", 404)
+                    return
+                internal = route.get("internal", False)
+                req.host, req.port, req.scheme, req.path = route["host"], route["port"], route["scheme"], route["path"]
+                if route.get("secret"):
+                    key = self.secret(route["secret"])
+                    if not key:
+                        self.deny(flow, "MCP credential is not configured", 503)
+                        return
+                    req.headers["authorization"] = "Bearer " + key
+            else:
+                self.deny(flow, "Unknown gateway route", 404)
+                return
+        else:
+            if req.port not in (80, 443) or req.scheme not in ("http", "https"):
+                self.deny(flow, "Only HTTP(S) on ports 80 and 443 is allowed")
+                return
+            if client["role"] == "service":
+                host = req.host.lower().rstrip(".")
+                if not any(host == d or host.endswith("." + d) for d in client["domains"]):
+                    self.deny(flow, "Service destination is not allowed")
+                    return
+        req.headers.pop("proxy-authorization", None)
+        req.headers.pop("x-agent-key", None)
+        # Do not trust an independently supplied Host header. Keep mitmproxy's
+        # logical hostname intact across pooled CONNECT/HTTP2 requests. The
+        # kernel checks actual destination IPs, including after DNS rebinding.
+        req.host_header = req.host + (":" + str(req.port) if req.port not in (80, 443) else "")
+        try:
+            if not internal:
+                await self.public_address(req.host, req.port)
+        except (OSError, ValueError):
+            self.deny(flow, "Upstream destination denied")
+            return
+        flow.metadata["route"] = req.host
+        if self.blocked(flow):
+            self.deny(flow, "Upstream blocked by monitor policy")
+            return
+        self.active[flow.id] = flow
+        req.stream = True
+
+    @fail_closed
+    def responseheaders(self, flow):
+        self.log(flow, "response_headers", status=flow.response.status_code,
+                 url=flow.metadata.get("fen_url"), route=flow.metadata.get("route"),
+                 headers=redact_headers(flow.response.headers))
+        # SSE, downloads, and uploads must not be buffered in memory.
+        flow.response.stream = True
+
+    @fail_closed
+    def response(self, flow):
+        self.log(flow, "complete", status=flow.response.status_code)
+        if not flow.websocket:
+            self.active.pop(flow.id, None)
+
+    @fail_closed
+    def websocket_end(self, flow):
+        self.log(flow, "websocket_end")
+        self.active.pop(flow.id, None)
+
+    @fail_closed
+    def error(self, flow):
+        self.log(flow, "error", reason="upstream transport failure")
+        self.active.pop(flow.id, None)
+
+
+if os.environ.get("GATEWAY_TESTING") != "1":
+    try:
+        addons = [Gateway()]
+    except Exception:
+        os._exit(70)

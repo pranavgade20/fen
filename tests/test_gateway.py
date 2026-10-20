@@ -1,0 +1,152 @@
+import asyncio
+import importlib.util
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+os.environ['GATEWAY_TESTING']='1'
+spec=importlib.util.spec_from_file_location('gateway',Path(__file__).parents[1]/'gateway/gateway.py')
+gateway=importlib.util.module_from_spec(spec);spec.loader.exec_module(gateway)
+from mitmproxy import http
+from mitmproxy.test import tflow
+
+
+class GatewayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp=tempfile.TemporaryDirectory()
+        self.output=io.StringIO()
+        log=logging.getLogger(self.id());log.handlers=[logging.StreamHandler(self.output)];log.setLevel(logging.INFO)
+        cfg={'clients':{'172.30.80.20':{'name':'a','run_id':'run-a','tool':'codex','role':'agent','browser_ip':'172.30.80.100','mcps':['playwright','gmail']},
+                        '172.30.80.100':{'name':'a','run_id':'run-a','tool':'codex','role':'browser'}},
+             'mcps':{'gmail':{'host':'172.30.80.3','port':8443,'scheme':'https','path':'/mcp','internal':True,'secret':'gmail-mcp-key'}}}
+        self.g=gateway.Gateway(cfg,log);self.g.secrets=Path(self.temp.name)
+        (self.g.secrets/'agents').mkdir();(self.g.secrets/'agents/a').write_text('agent-key')
+        (self.g.secrets/'openai-key').write_text('provider-secret')
+        (self.g.secrets/'gmail-mcp-key').write_text('gmail-secret')
+        self.g.public_address=AsyncMock(return_value='8.8.8.8')
+
+    def tearDown(self):self.temp.cleanup()
+
+    def flow(self,path='/openai/v1/responses',port=8081,ip='172.30.80.20'):
+        f=tflow.tflow();f.client_conn.peername=(ip,50000);f.client_conn.sockname=('172.30.80.2',port)
+        f.request=http.Request.make('POST','http://gateway:'+str(port)+path,headers={'Authorization':'Bearer agent-key'})
+        return f
+
+    async def test_inference_injects_secret_only_after_auth(self):
+        f=self.flow();await self.g.requestheaders(f)
+        self.assertEqual(f.request.host,'api.openai.com');self.assertEqual(f.request.path,'/v1/responses')
+        self.assertEqual(f.request.headers['authorization'],'Bearer provider-secret')
+        self.assertEqual(f.request.port,443)
+        self.assertEqual(f.request.scheme,'https')
+        self.assertNotIn('agent-key',self.output.getvalue());self.assertNotIn('provider-secret',self.output.getvalue())
+
+    async def test_bad_auth_never_injects_credentials(self):
+        f=self.flow();f.request.headers['authorization']='Bearer wrong';await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code,401);self.g.public_address.assert_not_awaited()
+
+    async def test_browser_cannot_access_services_even_with_stolen_key(self):
+        f=self.flow('/mcp/gmail',ip='172.30.80.100');await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code,403)
+
+    async def test_mcp_browser_selected_from_network_identity(self):
+        f=self.flow('/mcp/playwright');await self.g.requestheaders(f)
+        self.assertEqual((f.request.host,f.request.port),('172.30.80.100',8931));self.assertNotIn('authorization',f.request.headers)
+
+    async def test_unknown_mcp_cannot_route(self):
+        f=self.flow('/mcp/../../gmail');await self.g.requestheaders(f);self.assertEqual(f.response.status_code,403)
+
+    async def test_private_destinations_fail_closed(self):
+        f=self.flow('/',8080);f.request.port=443;f.request.scheme='https';f.request.host='example.com'
+        self.g.public_address.side_effect=ValueError('private')
+        await self.g.requestheaders(f);self.assertEqual(f.response.status_code,403)
+
+    async def test_subscription_inference_preserves_native_auth(self):
+        f=self.flow('/v1/messages',8080);f.request.host='api.anthropic.com';f.request.port=443;f.request.scheme='https'
+        f.request.headers['authorization']='Bearer subscription-token'
+        await self.g.requestheaders(f)
+        self.assertIsNone(f.response)
+        self.assertEqual(f.request.headers['authorization'],'Bearer subscription-token')
+        self.assertIn('inference',self.output.getvalue())
+        self.assertNotIn('subscription-token',self.output.getvalue())
+
+    async def test_response_and_query_secrets_are_redacted(self):
+        f=self.flow('/health?code=secret-code');f.request.headers['Cookie']='session=secret-cookie'
+        await self.g.requestheaders(f)
+        f.response=http.Response.make(200,b'',{'set-cookie':'session=response-secret','x-request-id':'visible'})
+        self.g.responseheaders(f)
+        logs=self.output.getvalue()
+        for value in ['secret-code','secret-cookie','response-secret']:self.assertNotIn(value,logs)
+        self.assertIn('visible',logs);self.assertTrue(f.response.stream)
+
+    async def test_custom_gateway_key_header_is_redacted(self):
+        f=self.flow('/mcp/playwright');f.request.headers.pop('authorization')
+        f.request.headers['X-Agent-Key']='agent-key'
+        await self.g.requestheaders(f)
+        self.assertNotIn('agent-key',self.output.getvalue())
+        self.assertNotIn('x-agent-key',f.request.headers)
+        self.assertEqual((f.request.host,f.request.port),('172.30.80.100',8931))
+
+    async def test_connect_restricts_ports(self):
+        f=self.flow('/',8080);f.request.port=22;await self.g.http_connect(f)
+        self.assertEqual(f.response.status_code,403)
+
+    async def test_monitor_blocks_registered_run_before_credentials_are_injected(self):
+        self.g.policy['blocked_runs'] = ['run-a']
+        f=self.flow()
+        await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code,403)
+        self.assertNotIn('provider-secret',str(f.request.headers))
+        self.g.public_address.assert_not_awaited()
+
+    async def test_monitor_blocks_mcp_upstream_hostname(self):
+        self.g.policy['blocked_hosts'] = ['api.openai.com']
+        f=self.flow()
+        await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code,403)
+        self.assertNotIn(f.id,self.g.active)
+
+    async def test_audit_identity_survives_address_reassignment(self):
+        f=self.flow('/health')
+        await self.g.requestheaders(f)
+        self.g.clients['172.30.80.20']={'name':'b','run_id':'run-b','role':'agent'}
+        self.g.responseheaders(f)
+        events=[json.loads(line) for line in self.output.getvalue().splitlines()]
+        self.assertTrue(all(event['run_id']=='run-a' for event in events))
+        self.assertTrue(all(event['schema_version']==1 for event in events))
+
+    async def test_bad_policy_is_fail_closed(self):
+        path=Path(self.temp.name)/'policy.json'
+        path.write_text('{"schema_version": 1, "blocked_runs": "not-a-list"}')
+        self.g.policy_file=path
+        f=self.flow()
+        with patch.object(gateway.os,'_exit',side_effect=SystemExit(70)):
+            with self.assertRaises(SystemExit):
+                await self.g.requestheaders(f)
+
+    async def test_monitor_terminates_active_flow(self):
+        f=self.flow()
+        await self.g.requestheaders(f)
+        f.live=True
+        self.g.policy['blocked_runs']=['run-a']
+        with patch.object(f,'kill',wraps=f.kill) as kill:
+            task=asyncio.create_task(self.g.watch_policy())
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):await task
+            kill.assert_called_once()
+        self.assertNotIn(f.id,self.g.active)
+
+    async def test_policy_error_closes_gateway_instead_of_forwarding(self):
+        f=self.flow('/',8080);f.request.port=443;f.request.scheme='https';f.request.host='example.com'
+        self.g.public_address.side_effect=RuntimeError('injected policy failure')
+        with patch.object(gateway.os,'_exit',side_effect=SystemExit(70)) as stop:
+            with self.assertRaises(SystemExit):await self.g.requestheaders(f)
+            stop.assert_called_once_with(70)
+
+
+if __name__=='__main__':unittest.main()
