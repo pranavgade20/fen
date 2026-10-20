@@ -1,0 +1,261 @@
+import argparse
+from contextlib import redirect_stdout
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+def module(name, filename):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "scripts" / filename)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+installer = module("installer", "install.py")
+fen = module("fen", "fen.py")
+
+
+class InstallTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.source = self.base / "source with spaces"
+        self.runtime = self.base / "runtime"
+        self.source.mkdir()
+        for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "compose.yaml"):
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("source\n")
+        (self.source / "install.sh").chmod(0o777)
+        self.addCleanup(patch.stopall)
+        patch.object(installer, "ROOT", self.source).start()
+        patch.object(installer, "INSTALL_ROOT", self.runtime).start()
+        patch.object(installer.os, "chown").start()
+        patch.dict(os.environ, {"SUDO_USER": ""}).start()
+
+    def args(self, **changes):
+        values = dict(source=None, ref=None, update=False, user=None, state=None,
+                      prefix=None, egress_prefix=None, blocked_network=[])
+        return argparse.Namespace(**(values | changes))
+
+    def settings(self, **changes):
+        return dict(user="operator", home="/home/operator", state=str(self.base / "private"),
+                    prefix="172.22.50", egress_prefix="172.22.51",
+                    blocked_networks=["8.8.8.8/32"], **changes)
+
+    def save_settings(self, settings):
+        self.runtime.mkdir(exist_ok=True)
+        (self.runtime / "host.json").write_text(json.dumps(settings))
+
+    def fake_host_command(self, *args, **kwargs):
+        argv = list(map(str, args))
+        if len(argv) > 3 and argv[3] == "init":
+            flags = dict(zip(argv[4::2], argv[5::2]))
+            settings = installer.read_settings()
+            settings.update(user=flags["--user"], state=flags["--state"], prefix=flags["--prefix"],
+                            egress_prefix=flags["--egress-prefix"])
+            settings.setdefault("blocked_networks", [])
+            self.save_settings(settings)
+        return subprocess.CompletedProcess(argv, 0)
+
+    def test_local_install_and_update_preserve_config_and_follow_original_directory(self):
+        settings = self.settings()
+        self.save_settings(settings)
+        (self.runtime / ".env").write_text("private env")
+        state = Path(settings["state"])
+        state.mkdir()
+        (state / "credential").write_text("private credential")
+        (self.source / "removed.py").write_text("old code")
+        with patch.object(installer, "command", side_effect=self.fake_host_command) as command, \
+                patch.object(installer.pwd, "getpwnam", return_value=argparse.Namespace(pw_uid=1000)), \
+                redirect_stdout(io.StringIO()):
+            installer.install(self.args())
+            self.assertEqual(installer.read_settings(), settings | {
+                "source": {"kind": "filesystem", "path": str(self.source)}})
+            (self.source / "removed.py").unlink()
+            (self.source / "uncommitted.py").write_text("new code")
+            (self.source / "scripts/fen.py").write_text("edited code")
+            # Neither the current directory nor the installed runtime becomes the source.
+            with patch.object(installer, "ROOT", self.runtime):
+                installer.install(self.args(update=True))
+            invocations = [list(map(str, call.args)) for call in command.call_args_list]
+            self.assertTrue(any(argv[-1] == "build" for argv in invocations))
+            self.assertTrue(any(argv[-1] == "up" for argv in invocations))
+        self.assertFalse((self.runtime / "removed.py").exists())
+        self.assertEqual((self.runtime / "uncommitted.py").read_text(), "new code")
+        self.assertEqual((self.runtime / "scripts/fen.py").read_text(), "edited code")
+        self.assertEqual((self.runtime / ".env").read_text(), "private env")
+        self.assertEqual((state / "credential").read_text(), "private credential")
+        self.assertEqual(installer.read_settings()["prefix"], settings["prefix"])
+        self.assertEqual(installer.read_settings()["blocked_networks"], settings["blocked_networks"])
+        self.assertEqual(installer.read_settings()["state"], settings["state"])
+
+    def test_source_copy_excludes_secrets_git_caches_and_symlinks(self):
+        for name in (".git/config", ".env", "host.json", "state/secret", "node_modules/cache",
+                     "__pycache__/cache.pyc", "nested/.env"):
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("do not install")
+        (self.source / "link").symlink_to(self.base)
+        self.save_settings(self.settings())
+        state = self.runtime / "private-state"
+        state.mkdir()
+        (state / "secret").write_text("keep")
+        installer.sync_source(self.source, {"state": str(state)})
+        self.assertEqual((state / "secret").read_text(), "keep")
+        for name in (".git", ".env", "state", "node_modules", "__pycache__", "nested/.env", "link"):
+            self.assertFalse((self.runtime / name).exists(), name)
+        self.assertEqual((self.runtime / "install.sh").stat().st_mode & 0o7777, 0o755)
+        self.assertEqual((self.runtime / "scripts/fen.py").stat().st_mode & 0o7777, 0o644)
+
+    def test_missing_source_or_invalid_snapshot_keeps_installed_files(self):
+        self.save_settings(self.settings(source={"kind": "filesystem", "path": str(self.base / "missing")}))
+        (self.runtime / "old.py").write_text("keep")
+        original = (self.runtime / "host.json").read_bytes()
+        with patch.object(installer, "command") as command:
+            with self.assertRaisesRegex(ValueError, "source is unavailable"):
+                installer.install(self.args(update=True))
+        command.assert_not_called()
+        (self.source / "scripts/fen.py").unlink()
+        with self.assertRaisesRegex(ValueError, "Not a Fen source"):
+            installer.sync_source(self.source, {})
+        self.assertEqual((self.runtime / "old.py").read_text(), "keep")
+        self.assertEqual((self.runtime / "host.json").read_bytes(), original)
+
+    def test_custom_state_within_source_is_not_copied(self):
+        state = self.source / "private-runtime"
+        state.mkdir()
+        (state / "secret").write_text("private")
+        installer.sync_source(self.source, {"state": str(state)})
+        self.assertFalse((self.runtime / "private-runtime").exists())
+        self.assertEqual((state / "secret").read_text(), "private")
+
+    def test_install_source_cannot_be_inside_runtime(self):
+        nested = self.runtime / "checkout"
+        nested.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "outside the installed runtime"):
+            installer.source_for(self.args(source=str(nested)), {})
+
+    def test_old_install_requires_explicit_source_once_and_cannot_change_host_identity(self):
+        settings = self.settings()
+        with self.assertRaisesRegex(ValueError, "Run ./install.sh"):
+            installer.source_for(self.args(update=True), settings)
+        self.assertEqual(installer.source_for(self.args(), settings),
+                         {"kind": "filesystem", "path": str(self.source)})
+        for change in (dict(prefix="172.22.60"), dict(egress_prefix="172.22.61"), dict(state="/other")):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Existing host settings differ"):
+                installer.init_flags(self.args(**change), settings, "operator")
+        with self.assertRaisesRegex(ValueError, "operator account"):
+            installer.operator_name("other", settings)
+
+    def test_operator_defaults_to_uid_1000_or_agent(self):
+        with patch.object(installer.pwd, "getpwuid", return_value=argparse.Namespace(pw_name="myuser")):
+            self.assertEqual(installer.operator_name(None, {}), "myuser")
+        with patch.object(installer.pwd, "getpwuid", side_effect=KeyError):
+            self.assertEqual(installer.operator_name(None, {}), "agent")
+
+    def test_invalid_network_options_fail_before_host_changes(self):
+        for change in (dict(prefix="8.8.8"), dict(prefix="172.30.91"),
+                       dict(blocked_network=["::1/128"]), dict(blocked_network=["invalid"])):
+            with self.subTest(change=change), patch.object(installer, "command") as command:
+                with self.assertRaises(ValueError):
+                    installer.install(self.args(**change))
+                command.assert_not_called()
+
+    def test_update_uses_normal_admin_sudo_and_propagates_failure(self):
+        with patch.object(fen.os, "geteuid", return_value=1000), \
+                patch.object(fen.subprocess, "run", return_value=subprocess.CompletedProcess([], 5)) as run:
+            self.assertEqual(fen.main(["update"]), 5)
+        self.assertEqual(run.call_args.args[0], ["sudo", *fen.controller_args(["update"])])
+        with patch.object(fen.os, "geteuid", return_value=0), patch.object(fen.os, "umask"), \
+                patch.object(fen, "load", return_value=self.settings()), \
+                patch.object(fen, "command", return_value=subprocess.CompletedProcess([], 3)) as command:
+            self.assertEqual(fen.main(["update"]), 3)
+        self.assertEqual(command.call_args.args, ("/usr/bin/python3", "-I", fen.ROOT / "scripts/install.py", "--update"))
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.source), *map(str, args)],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, content):
+        (self.source / "version").write_text(content)
+        self.git("add", ".")
+        self.git("commit", "-qm", content)
+
+    def init_git(self):
+        self.git("init", "-q", "--initial-branch=main")
+        self.git("config", "user.name", "Fen tests")
+        self.git("config", "user.email", "fen@example.invalid")
+        self.commit("first")
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_failed_git_fetch_preserves_install_and_recorded_source(self):
+        settings = self.settings(source={"kind": "git", "url": (self.base / "missing.git").as_uri(), "ref": "main"})
+        self.save_settings(settings)
+        (self.runtime / "old.py").write_text("keep")
+        real_command = installer.command
+
+        def command(*args, **kwargs):
+            if args[0] == "git":
+                return real_command(*args, **kwargs)
+            return self.fake_host_command(*args, **kwargs)
+
+        with patch.object(installer, "command", side_effect=command), \
+                patch.object(installer.pwd, "getpwnam", return_value=argparse.Namespace(pw_uid=1000)), \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError):
+                installer.install(self.args(update=True))
+        self.assertEqual((self.runtime / "old.py").read_text(), "keep")
+        self.assertEqual(installer.read_settings(), settings)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_git_update_fetches_latest_recorded_branch_and_removes_deleted_files(self):
+        self.init_git()
+        source = installer.source_for(self.args(source=self.source.as_uri()), {})
+        with installer.fetch_source(source) as checkout:
+            installer.sync_source(checkout, {})
+        self.assertEqual(source["ref"], "main")
+        (self.source / "obsolete").write_text("old")
+        self.commit("second")
+        with installer.fetch_source(source) as checkout:
+            installer.sync_source(checkout, {})
+        self.assertEqual((self.runtime / "version").read_text(), "second")
+        (self.source / "obsolete").unlink()
+        self.commit("third")
+        self.git("checkout", "-qb", "new-default")
+        self.commit("other branch")
+        with installer.fetch_source(source) as checkout:
+            installer.sync_source(checkout, {})
+        self.assertEqual((self.runtime / "version").read_text(), "third")
+        self.assertFalse((self.runtime / "obsolete").exists())
+        self.assertFalse((self.runtime / ".git").exists())
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_git_tag_bare_repo_and_local_checkout_sources(self):
+        self.init_git()
+        self.git("tag", "v1")
+        self.commit("second")
+        source = installer.source_for(self.args(source=str(self.source), ref="v1"), {})
+        with installer.fetch_source(source) as checkout:
+            self.assertEqual((checkout / "version").read_text(), "first")
+        self.assertEqual(source["ref"], "v1")
+        self.assertEqual(installer.source_for(self.args(), {})["kind"], "filesystem")
+        bare = self.base / "bare.git"
+        self.git("clone", "-q", "--bare", self.source, bare)
+        source = installer.source_for(self.args(source=str(bare)), {})
+        self.assertEqual(source["kind"], "git")
+        with installer.fetch_source(source) as checkout:
+            self.assertEqual((checkout / "version").read_text(), "second")
+
+
+if __name__ == "__main__":
+    unittest.main()

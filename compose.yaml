@@ -160,6 +160,7 @@ services:
         bind: {create_host_path: false}
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/management:/run/fen-management:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts:ro
     mem_limit: 4g
     cpus: 2
@@ -193,6 +194,7 @@ services:
         bind: {create_host_path: false}
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/management:/run/fen-management:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts:ro
     mem_limit: 4g
     cpus: 2

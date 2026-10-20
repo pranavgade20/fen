@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Trusted host controller. This file and the Compose project stay outside sandboxes."""
+"""Fen host launcher and container controller. Keep this file outside sandboxes."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -8,11 +8,16 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import secrets
+import shlex
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import uuid
 
@@ -20,6 +25,335 @@ ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / "host.json"
 STATE = Path("/var/lib/fen")
 CFG = {}
+RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
+MAX_INPUT = 1024 * 1024
+
+
+def new_run_id():
+    return time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(4)
+
+
+def controller_args(args):
+    return ["/usr/bin/python3", "-I", str(ROOT / "scripts/fen.py"), *map(str, args)]
+
+
+def session_env():
+    # Use a separate tmux server and permit attaching from another multiplexer.
+    return {k: v for k, v in os.environ.items()
+            if k not in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR", "STY", "SCREENDIR")}
+
+
+def tmux_args(*args):
+    # Do not inherit user configuration that could kill sessions on disconnect.
+    return ["tmux", "-L", "fen", "-f", "/dev/null", *args]
+
+
+def start_session(args):
+    backend = next((name for name in ("tmux", "screen") if shutil.which(name)), None)
+    if backend is None:
+        raise ValueError("Install tmux or screen for resumable runs, or use fen run --foreground")
+    run_id = new_run_id()
+    name = "fen-" + run_id
+    workspace = (args.workspace or Path.cwd()).resolve()
+    invocation = ["sudo", *controller_args([args.action, "--foreground",
+                                           "--run-id", run_id, "--backend", backend, "--workspace", workspace,
+                                           args.tool, *args.command])]
+    print(f"Fen run {run_id} ({backend}). Resume with: fen resume {run_id}",
+          file=sys.stderr, flush=True)
+    prefix = "Ctrl-b" if backend == "tmux" else "Ctrl-a"
+    print(f"Detach with {prefix}, then d. Exiting the agent ends the run.",
+          file=sys.stderr, flush=True)
+    if backend == "tmux":
+        # A single shell command protects literal arguments (including tmux's
+        # own semicolon separator); exec keeps the controller as the pane job.
+        invocation = tmux_args("new-session", *(["-d"] if args.detach else []),
+                               "-s", name, "-c", str(workspace),
+                               "exec " + shlex.join(invocation))
+    else:
+        invocation = ["screen", "-c", "/dev/null", "-dm" if args.detach else "-m", "-S", name, *invocation]
+    result = subprocess.run(invocation, cwd=workspace, env=session_env())
+    if result.returncode == 0 and args.detach:
+        print(run_id, flush=True)
+    return result.returncode
+
+
+def list_sessions():
+    sessions = []
+    env = {**session_env(), "LC_ALL": "C"}
+    if shutil.which("tmux"):
+        result = subprocess.run(tmux_args("list-sessions", "-F",
+                                         "#{session_name}|#{session_attached}"),
+                                capture_output=True, text=True, env=env)
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                name, attached = line.rsplit("|", 1)
+                if name.startswith("fen-"):
+                    sessions.append(dict(name=name, backend="tmux", target="=" + name,
+                                         attached=attached != "0"))
+    if shutil.which("screen"):
+        result = subprocess.run(["screen", "-ls"], capture_output=True, text=True, env=env)
+        for line in result.stdout.splitlines():
+            match = re.match(r"\s*(\d+\.(fen-[\w-]+))\s+.*\((Attached|Detached)\)\s*$", line)
+            if match:
+                sessions.append(dict(name=match[2], backend="screen", target=match[1],
+                                     attached=match[3] == "Attached"))
+    return sorted(sessions, key=lambda session: session["name"])
+
+
+def show_sessions(sessions):
+    if not sessions:
+        print("No active Fen sessions.")
+        return
+    print(f"{'SESSION':48} {'BACKEND':8} STATE")
+    for session in sessions:
+        state = "attached" if session["attached"] else "detached"
+        print(f"{session['name']:48} {session['backend']:8} {state}")
+
+
+def resume_session(name):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Resume requires an interactive terminal (use ssh -t for remote commands)")
+    sessions = list_sessions()
+    if name:
+        sessions = [session for session in sessions
+                    if name in (session["name"], session["name"].removeprefix("fen-"), session["target"])]
+    if not sessions:
+        raise ValueError("No matching active Fen session; use fen ls to list agents")
+    if len(sessions) != 1:
+        show_sessions(sessions)
+        raise ValueError("Choose an agent with fen resume RUN_ID")
+    session = sessions[0]
+    if session["backend"] == "tmux":
+        invocation = tmux_args("attach-session", "-d", "-t", session["target"])
+    else:
+        invocation = ["screen", "-d", "-r", session["target"]]
+    # Detach a stale SSH client before attaching here. The server owns the job.
+    return subprocess.run(invocation, env=session_env()).returncode
+
+
+def operator_command(*args, **kw):
+    return command("runuser", "-u", CFG["user"], "--", *args,
+                   env=session_env(), timeout=15, **kw)
+
+
+def active_run(run_id):
+    # Never interpret IDs as paths, multiplexer selectors, or container names.
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        raise ValueError("Use the full run ID from fen ls")
+    record = load(STATE / "registry.json", {}).get(run_id)
+    if record is None:
+        raise ValueError("Unknown active run: " + run_id)
+    return record
+
+
+def agent_list():
+    result = []
+    for record in load(STATE / "registry.json", {}).values():
+        container = inspect(record["agent_container"])
+        state = container["State"]["Status"] if container else "starting"
+        result.append({k: record.get(k) for k in
+                       ("run_id", "tool", "workspace", "started", "backend", "manager")} | {"state": state})
+    return sorted(result, key=lambda record: record["run_id"])
+
+
+def show_agents(records):
+    if not records:
+        print("No active Fen agents.")
+    else:
+        print(f"{'ID':25} {'TOOL':7} {'ROLE':8} {'STATE':10} WORKSPACE")
+        for record in records:
+            role = "manager" if record.get("manager") else "worker"
+            print(f"{record['run_id']:25} {record['tool']:7} {role:8} {record['state']:10} {record['workspace']}")
+
+
+@contextmanager
+def terminal_lock(record):
+    with (STATE / "runs" / record["run_id"] / ".terminal.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def terminal_target(record):
+    if record.get("backend") not in ("tmux", "screen"):
+        raise ValueError("This run has no persistent terminal; start a new run without --foreground")
+    return "fen-" + record["run_id"]
+
+
+def screen_command(name, *args):
+    operator_command("screen", "-S", name, "-p", "0", "-X", *args, capture_output=True)
+    # -X queues work and returns before it runs. A query waits for the server,
+    # keeping temporary files alive until hardcopy/readbuf have completed.
+    operator_command("screen", "-S", name, "-p", "0", "-Q", "echo", "", capture_output=True)
+
+
+def read_agent(run_id, lines=200):
+    if type(lines) is not int or not 1 <= lines <= 10000:
+        raise ValueError("lines must be between 1 and 10000")
+    record = active_run(run_id)
+    name = terminal_target(record)
+    with terminal_lock(record):
+        if record["backend"] == "tmux":
+            result = operator_command(*tmux_args("capture-pane", "-p", "-J", "-t", "=" + name + ":0.0",
+                                                "-S", "-" + str(lines)),
+                                      capture_output=True, text=True)
+        else:
+            with tempfile.TemporaryDirectory(prefix="fen-screen-") as tmp:
+                os.chown(tmp, 1000, 1000)
+                path = Path(tmp) / "output"
+                screen_command(name, "hardcopy", "-h", path)
+                # Read as the operator, too: never follow its paths as root.
+                result = operator_command("cat", "--", path, capture_output=True, text=True)
+    text = result.stdout.rstrip("\n")
+    return "\n".join(text.splitlines()[-lines:]) + ("\n" if text else "")
+
+
+def write_agent(run_id, text):
+    if not isinstance(text, str) or len(text.encode()) > MAX_INPUT:
+        raise ValueError("Expected text of at most 1 MiB")
+    elif any(ord(char) < 32 and char not in "\n\t" for char in text) or "\x7f" in text:
+        raise ValueError("Text cannot contain terminal control characters")
+    record = active_run(run_id)
+    name = terminal_target(record)
+    with terminal_lock(record):
+        if record["backend"] == "tmux":
+            target = "=" + name + ":0.0"
+            buffer = "fen-" + uuid.uuid4().hex
+            try:
+                operator_command(*tmux_args("load-buffer", "-b", buffer, "-"),
+                                 input=text.encode(), capture_output=True)
+                operator_command(*tmux_args("paste-buffer", "-d", "-p", "-b", buffer, "-t", target),
+                                 capture_output=True)
+                operator_command(*tmux_args("send-keys", "-t", target, "Enter"), capture_output=True)
+            finally:
+                try:
+                    operator_command(*tmux_args("delete-buffer", "-b", buffer), capture_output=True)
+                except subprocess.CalledProcessError:
+                    pass  # paste-buffer -d already removed it
+        else:
+            # Screen does not bracket programmatic pastes. The agent editors
+            # understand this protocol; submit outside the pasted text.
+            with tempfile.TemporaryDirectory(prefix="fen-screen-") as tmp:
+                path = Path(tmp) / "input"
+                path.write_bytes(("\x1b[200~" + text + "\x1b[201~").encode())
+                os.chown(path, 1000, 1000)
+                os.chown(tmp, 1000, 1000)
+                screen_command(name, "readbuf", path)
+                screen_command(name, "paste", ".")
+                # The job may exit on submission, so do not query afterwards.
+                operator_command("screen", "-S", name, "-p", "0", "-X", "stuff", "\r", capture_output=True)
+
+
+def kill_agent(run_id):
+    record = active_run(run_id)
+    # Prevent a launcher still waiting for its browser from starting the agent
+    # after containers were removed. The launcher owns cleanup on normal exit.
+    def launcher_alive():
+        try:
+            start = Path("/proc", str(record["launcher_pid"]), "stat").read_text().rsplit(")", 1)[1].split()[19]
+            return (record["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    and start == record.get("launcher_start"))
+        except FileNotFoundError:
+            return False
+
+    if launcher_alive():
+        try:
+            os.kill(record["launcher_pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if record["launcher_pid"] == os.getpid():
+            # A manager may stop itself. Let its request finish so the main
+            # thread can shut down this server and clean up the containers.
+            return
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            if run_id not in load(STATE / "registry.json", {}):
+                return
+            if not launcher_alive():
+                break
+            time.sleep(0.1)
+        if launcher_alive():
+            raise RuntimeError("Launcher is still stopping; retry fen kill after it exits")
+    # Also handle launchers which crashed before cleaning up.
+    unregister(record)
+
+
+def management_request(manager, request):
+    if not isinstance(request, dict):
+        raise ValueError("Expected a JSON object")
+    action = request.get("action")
+    if action == "ls":
+        return agent_list()
+    if action == "read":
+        return read_agent(request.get("run_id"), request.get("lines", 200))
+    if action == "write":
+        write_agent(request.get("run_id"), request.get("text"))
+        return {"delivered": True}
+    if action == "kill":
+        kill_agent(request.get("run_id"))
+        return {"stopped": True}
+    if action == "run":
+        tool, argv = request.get("tool"), request.get("command", [])
+        if tool not in ("codex", "claude") or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+            raise ValueError("Expected codex or claude and an argument list")
+        # Container paths refer only to the manager's workspace. Never accept
+        # arbitrary host paths or mounts from a management client.
+        workspace_path = request.get("workspace", "/workspace")
+        if not isinstance(workspace_path, str):
+            raise ValueError("Expected a workspace path")
+        path = Path(workspace_path)
+        if not path.is_absolute():
+            path = Path("/workspace") / path
+        if not path.is_relative_to("/workspace") or ".." in path.parts:
+            raise ValueError("Worker workspaces must be inside /workspace")
+        root = Path(manager["workspace"]).resolve()
+        workspace = (root / path.relative_to("/workspace")).resolve(strict=True)
+        if not workspace.is_relative_to(root):
+            raise ValueError("Worker workspace escapes the manager's workspace")
+        validate_workspace(workspace, CFG["home"], 1000)
+        result = operator_command(*controller_args(["run", "--detach", "--workspace", workspace, tool, *argv]),
+                                  capture_output=True, text=True)
+        run_id = result.stdout.strip()
+        if not RUN_ID.fullmatch(run_id):
+            raise RuntimeError("Worker startup did not return a run ID")
+        return {"run_id": run_id}
+    raise ValueError("Manager commands are limited to ls, run, read, write, and kill")
+
+
+@contextmanager
+def management_server(record):
+    if not record.get("manager"):
+        yield
+        return
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(30)
+            try:
+                data = self.rfile.readline(MAX_INPUT * 2 + 1)
+                if len(data) > MAX_INPUT * 2 or not data.endswith(b"\n"):
+                    raise ValueError("Request too large or incomplete")
+                result = management_request(record, json.loads(data))
+                response = {"ok": True, "result": result}
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                response = {"ok": False, "error": str(error)}
+            try:
+                self.wfile.write(json.dumps(response).encode() + b"\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    # Serial requests bound resource usage and avoid concurrent input writes.
+    path = STATE / "runs" / record["run_id"] / "management" / "fen.sock"
+    with socketserver.UnixStreamServer(str(path), Handler) as server:
+        os.chown(path, 1000, 1000)
+        path.chmod(0o600)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            thread.join(timeout=35)
+            path.unlink(missing_ok=True)
 
 
 def command(*args, **kw):
@@ -287,12 +621,13 @@ def init(args):
         render_registry()
     install_firewall()
     atomic("/usr/local/bin/fen", f"""#!/bin/sh
-exec sudo /usr/bin/python3 -I {ROOT}/scripts/fen.py "$@"
+exec /usr/bin/python3 -I {shlex.quote(str(ROOT / "scripts/fen.py"))} "$@"
 """, 0o755)
     # Only the designated trusted SSH user can launch containers. Never add
     # agents to the Docker group or mount this launcher into their containers.
-    sudoers = (f"{CFG['user']} ALL=(root) NOPASSWD: /usr/bin/python3 -I {ROOT}/scripts/fen.py run *, "
-               f"/usr/bin/python3 -I {ROOT}/scripts/fen.py status\n")
+    allowed = ("run *", "manage *", "ls", "ls --json", "read *", "write *", "kill *", "status")
+    sudoers = f"{CFG['user']} ALL=(root) NOPASSWD: " + ", ".join(
+        f"/usr/bin/python3 -I {ROOT}/scripts/fen.py {action}" for action in allowed) + "\n"
     check = STATE / "sudoers.check"
     atomic(check, sudoers, 0o440)
     command("visudo", "-cf", check, stdout=subprocess.DEVNULL)
@@ -349,25 +684,35 @@ def next_slot(registry):
     return next((i for i in range(64) if i not in used), None)
 
 
-def register(tool, workspace):
+def register(tool, workspace, run_id=None, backend=None, manager=False):
+    name = run_id or new_run_id()
+    if not RUN_ID.fullmatch(name):
+        raise ValueError("Invalid run ID")
     with locked():
         registry = load(STATE / "registry.json", {})
         slot = next_slot(registry)
         if slot is None:
             raise ValueError("64 runs are registered; stop some runs or use fen gc for crashed launchers")
-        name = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(4)
+        if (STATE / "runs" / name).exists():
+            raise ValueError("Run ID already exists")
         record = dict(run_id=name, tool=tool, slot=slot, agent_ip=CFG["prefix"] + "." + str(20 + slot),
                       browser_ip=CFG["prefix"] + "." + str(128 + slot), mcps=enabled_mcps(),
                       started=time.time(), workspace=str(workspace), launcher_pid=os.getpid(),
+                      launcher_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
+                      backend=backend, manager=manager,
                       boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                       agent_container="fen-" + name, browser_container="fen-browser-" + name)
         directory = private_dir("runs/" + name)
         (directory / "config").mkdir(mode=0o755)
         (directory / "config").chmod(0o755)
         private_dir("runs/" + name + "/artifacts", 1000)
+        # Every run gets an empty mount point; only managers receive a socket.
+        (directory / "management").mkdir(mode=0o755)
+        (directory / "management").chmod(0o755)
         token = secrets.token_hex(32)
         atomic(STATE / "secrets/agents" / name, token + "\n", uid=1000)
-        atomic(directory / "config/client.json", {"token": token, "mcps": record["mcps"]}, 0o644)
+        atomic(directory / "config/client.json", {"token": token, "mcps": record["mcps"],
+                                                 "manager": manager}, 0o644)
         atomic(directory / "config/mcp.json", {"mcpServers": {
             m: {"type": "http", "url": "http://gateway:8081/mcp/" + m, "headers": {"X-Agent-Key": token}}
             for m in record["mcps"]}}, 0o644)
@@ -424,7 +769,7 @@ def run_agent(args):
     if not gateway_id or inspect(gateway_id)["State"].get("Health", {}).get("Status") != "healthy":
         raise ValueError("Gateway is not healthy; run sudo fen up first")
     prepare_login_dirs()
-    record = register(args.tool, workspace)
+    record = register(args.tool, workspace, args.run_id, args.backend, args.action == "manage")
     env = runtime_env(record, workspace)
     print(f"Fen run {record['run_id']} · {args.tool} · {workspace}", file=sys.stderr, flush=True)
     print(f"Browser files: /artifacts (host: {STATE}/runs/{record['run_id']}/artifacts)", file=sys.stderr, flush=True)
@@ -436,9 +781,10 @@ def run_agent(args):
         if invocation and invocation[0] == "--":
             invocation = invocation[1:]
         tty = [] if sys.stdin.isatty() and sys.stdout.isatty() else ["-T"]
-        result = subprocess.run(compose_args("run", "--rm", "--no-deps", *tty,
-                               "--name", record["agent_container"], "--label", "fen.run=" + record["run_id"],
-                               args.tool, *invocation), env=env)
+        with management_server(record):
+            result = subprocess.run(compose_args("run", "--rm", "--no-deps", *tty,
+                                   "--name", record["agent_container"], "--label", "fen.run=" + record["run_id"],
+                                   args.tool, *invocation), env=env)
         return result.returncode
     finally:
         unregister(record)
@@ -455,8 +801,9 @@ def up():
     compose("up", "-d", "--wait", "--wait-timeout", "90", *services)
 
 
-def main():
+def main(argv=None):
     global CFG, STATE
+    argv = sys.argv[1:] if argv is None else argv
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="action", required=True)
     p = sub.add_parser("init")
@@ -467,11 +814,29 @@ def main():
     p.add_argument("--blocked-network", action="append", default=[])
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
-    p = sub.add_parser("run")
-    p.add_argument("--workspace", type=Path)
-    p.add_argument("tool", choices=["claude", "codex"])
-    p.add_argument("command", nargs=argparse.REMAINDER)
-    for name in ("block", "unblock", "stop"):
+    sub.add_parser("update", help="Reinstall and rebuild from the original install source")
+    for name in ("run", "manage"):
+        p = sub.add_parser(name, help="Start an agent" if name == "run" else "Start an agent with Fen management access")
+        p.add_argument("--workspace", type=Path)
+        mode = p.add_mutually_exclusive_group()
+        mode.add_argument("--foreground", action="store_true",
+                          help="Run without tmux/screen (automatic without a terminal)")
+        mode.add_argument("--detach", "-d", action="store_true", help="Start a persistent session in the background")
+        p.add_argument("--run-id", help=argparse.SUPPRESS)
+        p.add_argument("--backend", choices=("tmux", "screen"), help=argparse.SUPPRESS)
+        p.add_argument("tool", choices=["claude", "codex"])
+        p.add_argument("command", nargs=argparse.REMAINDER)
+    p = sub.add_parser("ls", help="List active agents")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("read", help="Read an agent's terminal snapshot")
+    p.add_argument("run_id")
+    p.add_argument("--lines", type=int, default=200)
+    p = sub.add_parser("write", help="Send and submit text to an agent")
+    p.add_argument("run_id")
+    p.add_argument("text", nargs="?", help="Literal text; omit to read stdin")
+    p = sub.add_parser("resume", help="Reattach to an active terminal session")
+    p.add_argument("session", nargs="?", help="Run ID from fen ls; optional if only one session exists")
+    for name in ("block", "unblock", "stop", "kill"):
         p = sub.add_parser(name)
         p.add_argument("run_id")
     for name in ("events", "urls"):
@@ -481,23 +846,61 @@ def main():
     p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token"])
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    session_action = args.action == "resume" or (
+        args.action in ("run", "manage") and not args.foreground
+        and (args.detach or (sys.stdin.isatty() and sys.stdout.isatty())))
+    if session_action:
+        if os.geteuid() == 0:
+            cfg = load(SETTINGS)
+            if not cfg:
+                raise ValueError("Initialize this host with ./install.sh first")
+            # A root-owned multiplexer would expose a host root shell through
+            # its command prompt. Even sudo fen runs it as the operator.
+            user = pwd.getpwnam(cfg["user"])
+            if user.pw_uid != 1000:
+                raise ValueError("The configured SSH/operator account must have UID 1000")
+            return subprocess.run(["runuser", "-u", cfg["user"], "--",
+                                   *controller_args(argv)]).returncode
+        if args.action in ("run", "manage"):
+            return start_session(args)
+        if args.action == "resume":
+            return resume_session(args.session)
     if os.geteuid() != 0:
-        raise SystemExit("Use sudo or the installed fen launcher")
+        return subprocess.run(["sudo", *controller_args(argv)]).returncode
     os.umask(0o077)
     if args.action == "init":
         init(args)
         return 0
     CFG = load(SETTINGS)
     if not CFG:
-        raise ValueError("Initialize this host with scripts/bootstrap.sh first")
+        raise ValueError("Initialize this host with ./install.sh first")
     STATE = Path(CFG["state"])
-    if args.action == "build":
+    if args.action == "update":
+        return command("/usr/bin/python3", "-I", ROOT / "scripts/install.py", "--update").returncode
+    elif args.action == "build":
         compose("--profile", "*", "build")
     elif args.action == "up":
         up()
-    elif args.action == "run":
+    elif args.action in ("run", "manage"):
         return run_agent(args)
+    elif args.action == "ls":
+        records = agent_list()
+        if args.json:
+            print(json.dumps(records))
+        else:
+            show_agents(records)
+    elif args.action == "read":
+        print(read_agent(args.run_id, args.lines), end="")
+    elif args.action == "write":
+        text = args.text
+        if text is None:
+            if sys.stdin.isatty():
+                raise ValueError("Provide text or pipe it over stdin")
+            text = sys.stdin.read(MAX_INPUT + 1)
+        write_agent(args.run_id, text)
+    elif args.action in ("kill", "stop"):
+        kill_agent(args.run_id)
     elif args.action == "status":
         compose("ps", "--all")
         print(json.dumps(load(STATE / "registry.json", {}), indent=2))
@@ -509,17 +912,12 @@ def main():
             policy["blocked_runs"] = sorted(blocked)
             atomic(STATE / "control/policy.json", policy, 0o644)
         print("Policy updated. New requests are checked immediately; active flows are checked every 250 ms.")
-    elif args.action in ("stop", "gc"):
+    elif args.action == "gc":
         registry = load(STATE / "registry.json", {})
-        if args.action == "stop":
-            if args.run_id not in registry:
-                raise ValueError("Unknown active run")
-            unregister(registry[args.run_id])
-        else:
-            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-            for record in registry.values():
-                if record["boot_id"] != boot or not Path("/proc", str(record["launcher_pid"])).exists():
-                    unregister(record)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        for record in registry.values():
+            if record["boot_id"] != boot or not Path("/proc", str(record["launcher_pid"])).exists():
+                unregister(record)
     elif args.action in ("events", "urls"):
         for path in sorted((STATE / "events").glob("????-??-??.jsonl")):
             with path.open() as stream:
@@ -564,7 +962,7 @@ if __name__ == "__main__":
         signal.signal(sig, interrupted)
     try:
         sys.exit(main())
-    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         print("fen: " + str(error), file=sys.stderr)
         sys.exit(1)
     except KeyboardInterrupt:

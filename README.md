@@ -10,6 +10,62 @@ fen run claude
 
 Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser, and removes both containers on exit. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
 
+Interactive runs start in a named **tmux** session, falling back to **screen**
+when tmux is unavailable. Disconnecting SSH or detaching leaves the agent and
+its browser running. After reconnecting to the same server as the same account:
+
+```sh
+fen ls                       # List active agents and their run IDs
+fen resume                   # Resume when there is exactly one session
+fen resume RUN_ID            # Reattach to a particular agent
+```
+
+Detach with **Ctrl-b, then d** in tmux, or **Ctrl-a, then d** in screen.
+Resuming detaches any previous terminal still attached to that session.
+Exiting the agent normally ends the run and cleans up its containers. Sessions
+survive connection loss, but not a server reboot. All commands use the same run
+IDs shown by `fen ls`.
+
+Piped/scripted runs stay in the foreground and preserve their exit status.
+Use `fen run --foreground codex` to opt out explicitly, including when managing
+your own terminal session. If neither multiplexer is installed, interactive
+runs fail with installation guidance.
+
+## Manage agents
+
+```sh
+fen run --detach codex       # Start a worker in the background; print its ID
+fen ls
+fen ls --json                # Machine-readable list
+fen read RUN_ID              # Last 200 lines of terminal text
+fen read RUN_ID --lines 50
+fen write RUN_ID "Run the tests and fix any failures"
+cat task.txt | fen write RUN_ID
+fen kill RUN_ID              # Stop the agent and its browser; keep artifacts
+
+fen manage codex             # Or: fen manage claude
+```
+
+`write` sends literal text and submits Enter. `read` returns a terminal snapshot
+and available scrollback, including the agent's terminal UI; it is not a
+structured conversation transcript. Successful input delivery does not mean
+the agent has finished, or was ready to accept a prompt. Inspect its terminal
+before writing. Detached startup is asynchronous, so a new run may take a
+moment to appear in `ls` and become ready. Foreground runs without a multiplexer
+appear in `ls` and can be killed, but cannot be read, written to, or reattached.
+
+`manage` starts the same isolated agent with instructions and a `fen` client
+that can list, start, read, write to, and kill **all Fen agents for the operator
+account**, including existing runs. Workers started by a manager always run
+detached. Their workspace must be within the manager's `/workspace`; use
+container paths with `fen run --workspace`. Exiting the manager leaves workers
+running.
+
+Only management containers receive a Unix socket to a host controller that
+exposes these operations. Ordinary workers have no management socket. Managers
+receive no Docker socket, host shell, credential administration, or firewall
+controls through this interface.
+
 Agents have a writable container filesystem and passwordless `sudo`. They can
 install packages, edit system files and start processes inside the container.
 The writable layer—including `/usr`, `/etc`, `/root`, `/tmp`, and ordinary home
@@ -30,27 +86,58 @@ container.
 | Current project directory | `/workspace` |
 | Per-run browser output | `/artifacts`, read-only in the agent |
 
-## Deploy to a host
+## Install and update
 
-Use a dedicated **Debian 13** machine or VM with SSH and passwordless sudo (root SSH also works). The operator account must have UID 1000; bootstrap creates the named account if it does not exist. Allow roughly 8 GB for images/builds and 6 GB RAM per busy agent/browser pair. The 64-run address pool is an upper bound, not a capacity recommendation.
+Use a dedicated **Debian 13** machine or VM with sudo access (root also works). Allow roughly 8 GB for images/builds and 6 GB RAM per busy agent/browser pair. The 64-run address pool is an upper bound, not a capacity recommendation.
 
-From this checkout:
-
-```sh
-python3 scripts/deploy.py your-ssh-alias --user agent \
-  --blocked-network YOUR_SERVER_PUBLIC_IP/32
-```
-
-For a VM behind a hypervisor, also block the hypervisor's public IP. Use a real address in place of the placeholder. SSH aliases, identity files, and jump hosts come from your usual `~/.ssh/config`.
-
-Alternatively, copy/clone the repository to `/opt/fen`, then run on the server:
+From your source directory on that host:
 
 ```sh
-sudo sh /opt/fen/scripts/bootstrap.sh agent \
-  --blocked-network YOUR_SERVER_PUBLIC_IP/32
+cd ~/projects/fen
+./install.sh
 ```
 
-Bootstrap installs Docker, Compose, nftables and systemd units; builds all images; generates a host-specific CA and service credentials; and starts the gateway. It keeps source at `/opt/fen` and private runtime state at `/var/lib/fen`. It does not install an SSH key for a newly created operator account: add your normal public key there, or enter it with `sudo -iu agent` from the administrative account.
+The installer requests sudo automatically, installs host dependencies, copies
+the source into `/opt/fen`, builds the images, generates the host CA and service
+credentials, and starts the gateway. Private runtime state lives at `/var/lib/fen`.
+The existing UID 1000 account becomes the operator; if there is none, the
+installer creates `agent`. Use `--user NAME` to choose the UID 1000 account.
+New accounts need your SSH public key or can be entered with `sudo -iu agent`.
+
+After editing the source, update from any directory:
+
+```sh
+fen update
+```
+
+Fen remembers the original source in `/opt/fen/host.json`. A filesystem install
+updates from that exact directory, including uncommitted changes and new files;
+it does not pull Git. Files removed from the source are removed from the installed
+copy. Host settings, credentials, logs and login state are preserved. Editing
+the source takes effect when you run `fen update`.
+
+To install from a Git repository instead, pass its URL:
+
+```sh
+./install.sh https://your-git-host/team/fen.git
+# Or select a branch/tag:
+./install.sh git@your-git-host:team/fen.git --ref main
+```
+
+`fen update` fetches that repository and the recorded branch/tag, then rebuilds
+and refreshes services. A local bare Git repository is also accepted. Git uses
+the invoking administrator's Git/SSH credentials. There is no need to set up a
+separate repository on the server. Rerun `install.sh` to change the source or to
+register a source for an installation made with the old bootstrap script.
+
+Both installation and updates require administrative sudo access. Existing
+agents keep their images until they exit; new runs use the rebuilt images.
+Refreshing the shared gateway can briefly interrupt active connections.
+
+For a VM behind a hypervisor, block the hypervisor's public IP as well as any
+additional host public IPs with `./install.sh --blocked-network ADDRESS/32`.
+Use real addresses. `./install.sh --help` lists optional network and state
+directory settings; subsequent updates retain them automatically.
 
 Run from a project directory owned by the operator:
 
@@ -87,7 +174,14 @@ project-file ownership. `sudo` grants root inside the container without a
 password. Proxy settings and certificate trust are preserved for root commands;
 APT also has explicit proxy configuration.
 
-The narrow sudoers entry permits the operator to launch runs and view status. Administrative commands require sudo. Do not add agents to the Docker group. For a fresh operator account without general sudo access, execute administrative commands from your original SSH admin account.
+The narrow sudoers entry permits the operator to launch and manage agents.
+Host administration still requires sudo. Do not add agents to the Docker group.
+For a fresh operator account without general sudo access, execute administrative
+commands from your original SSH admin account.
+
+Terminal multiplexers run as the operator, with only the container controller
+using sudo. Fen uses a separate tmux server named `fen` and starts sessions
+without personal tmux/screen configuration.
 
 ## Network boundary
 
@@ -159,7 +253,7 @@ sudo fen urls --run RUN_ID
 sudo fen events --run RUN_ID
 sudo fen block RUN_ID
 sudo fen unblock RUN_ID
-sudo fen stop RUN_ID
+fen kill RUN_ID
 sudo fen gc
 ```
 
@@ -180,12 +274,14 @@ There is no dashboard or AI monitor yet. The log schema, run IDs and policy file
 
 ## Development and verification
 
-The Git workflow for pushing to the host and developing there is documented in
+The source and update workflow is documented in
 [docs/development.md](docs/development.md). The development checkout is separate
 from the installed runtime so editing source does not change active services.
 
 ```sh
 python3 -m unittest discover -s tests -p test_controller.py -v
+python3 -m unittest discover -s tests -p test_sessions.py -v
+python3 -m unittest discover -s tests -p test_install.py -v
 
 # On an initialized Docker host:
 sudo docker run --rm --network none --entrypoint python \
@@ -194,8 +290,17 @@ sudo docker run --rm --network none --entrypoint python \
 sudo python3 /opt/fen/tests/integration.py
 ```
 
-The integration test creates two disposable runs, installs a package using sudo through the audited proxy, tests forbidden network paths as both the normal user and container root, takes independent screenshots, verifies shared login mounts, blocks one run while the other continues, and checks cleanup and logs. Fresh runs must lose system/package changes while retaining project and login files. It does not log in to or purchase inference from either provider.
+The controller and session tests need only Python; live session tests use tmux
+and screen when installed. They simulate a lost terminal connection, send
+multiline input, read output, and reattach to the same process with each backend.
 
-To update: deploy this repository again, or run `sudo fen build && sudo fen up` after updating `/opt/fen`. Existing disposable runs retain their images until exit. Use `fen gc` after a killed launcher or host crash. Artifacts are preserved. Back up private state and CLI login directories separately from the repository; a new host needs new native logins or an explicit credential migration.
+The Docker integration test creates two disposable runs, installs a package using sudo through the audited proxy, tests forbidden network paths as both the normal user and container root, takes independent screenshots, verifies shared login mounts, blocks one run while the other continues, and checks cleanup and logs. Fresh runs must lose system/package changes while retaining project and login files. It does not log in to or purchase inference from either provider.
+
+Use `fen update` to refresh the installed source, dependencies and images.
+Existing runs must be restarted to gain new behavior. Use `sudo fen gc` after
+a killed launcher or host crash.
+Artifacts are preserved. Back up private state and CLI login directories
+separately from the repository; a new host needs new native logins or an explicit
+credential migration.
 
 Compose one-off lifecycle follows [Docker's `compose run` behavior](https://docs.docker.com/reference/cli/docker/compose/run/); the network uses [Compose internal networks](https://docs.docker.com/reference/compose-file/networks/). The interception and control hooks use [mitmproxy's event API](https://docs.mitmproxy.org/stable/api/events.html).

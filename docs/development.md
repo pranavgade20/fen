@@ -1,112 +1,54 @@
-# Develop on the server
+# Develop and update Fen
 
-The current agent VM has:
+Keep your source in an ordinary directory on the host, such as `~/projects/fen`.
+It can be a Git checkout or a plain directory. Install once:
+
+```sh
+cd ~/projects/fen
+./install.sh
+```
+
+The installer sets up dependencies and services and remembers the absolute
+source path. It chooses the existing UID 1000 account as the operator, or creates
+`agent` if necessary. No bare Git remote, deployment hook, or manual copy to
+`/opt/fen` is required.
 
 | Path | Purpose |
 | --- | --- |
-| `/home/agent/repos/fen.git` | Bare Git remote, receiving pushes |
-| `/home/agent/projects/fen` | Development checkout owned by the SSH user |
-| `/opt/fen` | Installed runtime used by `fen` and systemd |
-| `/var/lib/fen` | Private runtime credentials, logs and run state |
+| `~/projects/fen` | Editable source; the filesystem update source |
+| `/opt/fen` | Installed, root-owned runtime used by `fen` and systemd |
+| `/var/lib/fen` | Private credentials, logs and run state |
 
-The bare remote rejects branch deletion and non-fast-forward pushes. Pushing
-updates the Git remote; pull in the development checkout when you are ready.
-There are no deployment hooks. The checkout has its own Git object files
-instead of hard links to the bare remote's objects.
-
-## From your computer
-
-The SSH alias `hetzner-agents` connects to the agent VM through your existing
-`hetzner` alias. On your own computer, use the SSH key already authorized on
-both machines:
-
-```sshconfig
-Host hetzner-agents
-    HostName 10.77.31.2
-    User agent
-    ProxyJump hetzner
-    IdentityFile ~/.ssh/id_ed25519
-    IdentitiesOnly yes
-    ServerAliveInterval 30
-```
-
-The workspace checkout already has `origin` and an upstream for `main`.
-After committing changes:
+Edit and test in the source directory, including with `fen run codex` or
+`fen run claude`. Changes made inside the sandbox persist in this directory.
+When ready, run from the **host shell**:
 
 ```sh
-cd fen
-git push
+fen update
 ```
 
-For a new checkout on another computer:
+This copies the current source, including uncommitted changes and new files,
+removes obsolete installed source, refreshes dependencies, rebuilds images,
+and updates services. It never pulls or modifies your checkout. `.git`, `.env`,
+`host.json`, local state and build caches are excluded from the source copy.
+Existing host configuration and private runtime state remain in place.
+
+Existing agents keep their current images; launch new runs to use rebuilt
+images. Updating the shared gateway can briefly interrupt active connections.
+Updating requires administrative sudo access, just like installing.
+
+If you prefer to update directly from a Git remote, install with its URL:
 
 ```sh
-git clone hetzner-agents:/home/agent/repos/fen.git
+./install.sh git@your-git-host:team/fen.git --ref main
+fen update
 ```
 
-## On the agent VM
+Without `--ref`, the installer records the repository's default branch at
+installation time. Updates fetch that same branch; an explicit tag stays on
+that tag. Git fetches use the invoking administrator's credentials.
 
-```sh
-ssh hetzner-agents
-cd ~/projects/fen
-git pull --ff-only
-fen run codex
-# Or:
-fen run claude
-```
-
-Edits and Git commits made inside the sandbox persist in the checkout because
-it is mounted at `/workspace`. Run network Git operations such as `git push`
-from the host SSH shell. The server checkout's `origin` is the local bare repo;
-that path is not mounted inside agent containers.
-
-Set your Git commit identity once if it is not already configured:
-
-```sh
-git config user.name "Your Name"
-git config user.email "you@example.com"
-```
-
-To share server-side edits back to your computer:
-
-```sh
-# On the server, after committing:
-git push
-
-# In your computer's checkout:
-git pull --ff-only
-```
-
-If both checkouts have new commits, reconcile them explicitly before pushing.
-Do not force-push over the other checkout's work.
-
-## Install a reviewed revision
-
-Editing the development checkout does not update the running gateway or agent
-images. From the host SSH shell, after reviewing and committing a revision:
-
-```sh
-cd ~/projects/fen
-git archive HEAD | sudo tar --no-same-owner --no-same-permissions -xf - -C /opt/fen
-sudo fen build
-sudo fen up
-```
-
-The archive contains tracked source files only; `.env`, `host.json`, credentials
-and runtime state remain outside Git. Newly launched agents use the rebuilt
-images. Existing runs continue with their existing images until they exit.
-
-To prepare the same Git layout on another initialized host:
-
-```sh
-mkdir -p ~/repos ~/projects
-git init --bare --initial-branch=main ~/repos/fen.git
-git --git-dir="$HOME/repos/fen.git" config receive.denyNonFastForwards true
-git --git-dir="$HOME/repos/fen.git" config receive.denyDeletes true
-```
-
-Push `main` from your source checkout, then on that host:
-
-```sh
-git clone --no-hardlinks ~/repos/fen.git ~/projects/fen
-```
+To move the filesystem source, switch to a different source, or migrate an old
+installation, rerun `./install.sh` from the desired directory (or pass a Git URL).
+Existing network settings, blocked networks, operator, state path, credentials
+and login state are retained without repeating the original flags.

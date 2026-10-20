@@ -51,3 +51,26 @@ Policy is the only capability an async monitor needs to change network access. R
 This policy interface controls onward network traffic, not CPU execution or filesystem writes. `fen stop RUN_ID` is a separate trusted host action that removes the agent and its browser. Already-delivered bytes cannot be withdrawn. Current blocking is run/host based; path-specific allow/deny rules and content inspection are future work.
 
 Shared MCP services may finish operations that were dispatched before a run was blocked. Their downstream calls carry the service identity, not the originating run identity.
+
+## Agent management
+
+`fen ls`, `fen read RUN_ID`, `fen write RUN_ID`, and `fen kill RUN_ID` operate
+on the host's registered runs. `kill` stops the launcher before removing the
+agent and browser, while preserving artifacts. `stop` remains available for
+existing administrative scripts.
+
+`fen manage codex|claude` explicitly grants an agent management access over all
+Fen runs for the configured operator account. A per-manager Unix socket is
+mounted at `/run/fen-management/fen.sock`; ordinary workers receive an empty
+directory at this mount point. The host controller accepts only list, start,
+read, write, and kill requests. Worker startup accepts workspace paths beneath
+the manager's `/workspace` and maps them to the host after validation. It cannot
+start another manager or change credentials, policy, Docker configuration, or
+arbitrary host mounts.
+
+Terminal operations run as the operator through tmux or screen, with bounded
+text input and serialized operations per run. Reading returns a snapshot of
+terminal text and scrollback; writing pastes text and submits Enter. These
+operations do not infer whether an agent is idle or whether a task completed.
+The manager socket is removed when its launcher exits; workers it started have
+independent launchers and remain running.

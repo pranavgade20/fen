@@ -19,4 +19,10 @@ else:
     # --mcp-config is variadic. A following boolean option must terminate it
     # before positional prompts or subcommands such as "auth login".
     command = ['claude', '--dangerously-skip-permissions', '--mcp-config', '/run/fen/mcp.json', '--strict-mcp-config']
+if config.get('manager'):
+    instructions = Path('/usr/local/share/fen-manager.txt').read_text()
+    if tool == 'codex':
+        command += ['-c', 'developer_instructions=' + json.dumps(instructions)]
+    else:
+        command += ['--append-system-prompt', instructions]
 os.execvp(command[0], [*command, *args])

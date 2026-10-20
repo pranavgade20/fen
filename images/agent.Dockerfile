@@ -22,6 +22,8 @@ RUN printf '%s\n' \
       'Acquire::https::CaInfo "/trust/bundle.pem";' \
       > /etc/apt/apt.conf.d/80fen-proxy
 COPY entrypoint.py /usr/local/bin/fen-entrypoint
+COPY --chmod=755 fen-client.py /usr/local/bin/fen
+COPY manager-instructions.txt /usr/local/share/fen-manager.txt
 ENV FEN_AGENT=${AGENT}
 USER 1000:1000
 WORKDIR /workspace
