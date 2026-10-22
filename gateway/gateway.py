@@ -284,7 +284,7 @@ class Gateway:
                 if name not in client.get("mcps", []):
                     self.deny(flow, "MCP is not granted to this agent")
                     return
-                route = self.config["mcps"].get(name)
+                route = client.get("custom_mcps", {}).get(name) or self.config["mcps"].get(name)
                 if name == "playwright":
                     route = {"host": client["browser_ip"], "port": 8931, "scheme": "http", "path": "/mcp", "internal": True}
                 if not route:
@@ -298,6 +298,8 @@ class Gateway:
                         self.deny(flow, "MCP credential is not configured", 503)
                         return
                     req.headers["authorization"] = "Bearer " + key
+                for key, value in route.get("headers", {}).items():
+                    req.headers[key] = value
             else:
                 self.deny(flow, "Unknown gateway route", 404)
                 return

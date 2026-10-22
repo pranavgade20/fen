@@ -114,6 +114,39 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_mcp_cannot_route(self):
         f=self.flow('/mcp/../../gmail');await self.g.requestheaders(f);self.assertEqual(f.response.status_code,403)
 
+    async def test_custom_mcp_routes_per_run_and_keeps_headers_out_of_audit(self):
+        client = self.g.clients['172.30.80.20']
+        client['mcps'].append('custom-tools')
+        client['custom_mcps'] = {'custom-tools': {'host': 'example.com', 'port': 443,
+            'scheme': 'https', 'path': '/tools?version=1',
+            'headers': {'Authorization': 'Bearer custom-secret', 'X-Custom': 'other-secret'}}}
+        f = self.flow('/mcp/custom-tools')
+        await self.g.requestheaders(f)
+        self.assertIsNone(f.response)
+        self.assertEqual(f.request.host, 'example.com')
+        self.assertEqual(f.request.path, '/tools?version=1')
+        self.assertEqual(f.request.headers['authorization'], 'Bearer custom-secret')
+        self.assertEqual(f.request.headers['x-custom'], 'other-secret')
+        self.g.public_address.assert_awaited_once_with('example.com', 443)
+        for secret in ('custom-secret', 'other-secret', 'agent-key'):
+            self.assertNotIn(secret, self.output.getvalue())
+        client['mcps'].remove('custom-tools')
+        self.assertTrue(self.g.blocked(f))
+        denied = self.flow('/mcp/custom-tools')
+        await self.g.requestheaders(denied)
+        self.assertEqual(denied.response.status_code, 403)
+        self.assertNotIn('other-secret', str(denied.request.headers))
+
+    async def test_custom_mcp_still_rejects_private_destinations(self):
+        client = self.g.clients['172.30.80.20']
+        client['mcps'].append('private-tools')
+        client['custom_mcps'] = {'private-tools': {'host': '127.0.0.1', 'port': 80,
+                                                  'scheme': 'http', 'path': '/mcp'}}
+        self.g.public_address.side_effect = ValueError('private address')
+        f = self.flow('/mcp/private-tools')
+        await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code, 403)
+
     async def test_dropping_mcp_revokes_existing_flow_and_new_requests(self):
         f = self.flow('/mcp/gmail')
         await self.g.requestheaders(f)

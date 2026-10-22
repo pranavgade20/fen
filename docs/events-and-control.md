@@ -61,21 +61,46 @@ on the host's registered runs. `kill` stops the launcher before removing the
 agent and browser, while preserving artifacts. `stop` remains available for
 existing administrative scripts.
 
-`fen manage codex|claude` explicitly grants an agent management access over all
-Fen runs for the configured operator account. A per-manager Unix socket is
-mounted at `/run/fen-management/fen.sock`; ordinary workers receive an empty
-directory at this mount point. The host controller accepts only list, start,
-read, write, patch, and kill requests. Worker startup accepts workspace paths beneath
-the manager's `/workspace`. The controller walks from the manager's pinned
-workspace using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, then
-bind-mounts the chosen directory under root-controlled runtime state. Detached
-launchers receive a single-use pin ID, not a mutable workspace pathname. The
-pin survives manager exit and is removed after the worker's containers stop.
-Abandoned startup pins can be reclaimed with `sudo fen gc`. The manager cannot
-start another manager or change host credential storage, policy, or arbitrary
-worker mounts through the broker. Adding a capability to a worker requires
-that the manager currently hold that capability. Host-authorized Docker access
-provides broader host control independently of the management broker.
+`fen manage codex|claude` grants read/write access to all Fen runs for the
+configured operator account. Its `fen_agents` MCP has exactly two tools:
+`read` (omit `run_id` to list agents, otherwise capture terminal text) and
+`write` (paste text and submit Enter). The container's `fen read` and `fen write`
+commands use the same requests.
+
+A per-manager Unix socket is mounted at `/run/fen-management/fen.sock`; ordinary
+workers receive an empty directory. The host dispatcher rejects all other
+operations and unexpected fields, including raw requests to start/kill agents,
+patch capabilities, or register MCPs. Management authority does not include
+adding Docker. Host operators retain the full CLI. Explicit host-authorized
+Docker access provides broader authority independently of this socket.
+
+Custom MCP definitions live in the operator's `~/.fen/mcp.json` as an
+`mcpServers` object. `fen mcp add` edits it without sudo and does not enable a
+provider by default. `add --transport http NAME URL` and `add NAME --url URL`
+accept the Claude and Codex setup conventions; stdio uses `add NAME -- COMMAND`.
+`list`, `get`, `remove`, and `add-json` operate on this same catalog. Read-only
+commands do not contact MCP servers. Plain output masks header/environment
+values; JSON output contains the full saved configuration.
+`--add mcp:NAME` selects it for a run. Configuration writes
+use a lock and atomic replacement, with mode 0600. The catalog is not mounted
+into agents. Each run has a private `custom-mcps.json` snapshot outside its
+container mounts; it is deleted on run cleanup. Registry/listing records carry
+names, never custom header credentials. HTTP definitions become per-run gateway
+routes with header injection after authentication; private destinations remain
+blocked. Only selected stdio commands, arguments, and environment values are
+copied into the agent's read-only configuration mount.
+Removing a catalog entry does not revoke an existing run: its snapshot remains
+usable across unrelated capability patches. Use `fen patch --drop mcp:NAME`
+to revoke that run's grant. A removed definition cannot be granted to new runs.
+
+Custom stdio MCPs run inside the agent under its ordinary permissions. Native
+clients use a transparent wrapper that stops the process group when the grant
+is dropped or its definition changes. The stable Fen MCP bridge provides
+`list_tools` and `call_tool` for live additions, with a bounded 120-second stdio
+request timeout. Its discovery client advertises no sampling or roots support;
+native stdio connections preserve the client's full protocol exchanges. Stdio
+grants are process/configuration controls within the agent, not a separate
+filesystem or credential security boundary.
 
 Each new run has a host-only `runs/RUN_ID/control.sock` for synchronous capability
 patches. It is outside all container mounts. Updates serialize through the run's
@@ -97,8 +122,9 @@ Terminal operations run as the operator through tmux or screen, with bounded
 text input and serialized operations per run. Reading returns a snapshot of
 terminal text and scrollback; writing pastes text and submits Enter. These
 operations do not infer whether an agent is idle or whether a task completed.
-The manager socket is removed when its launcher exits; workers it started have
-independent launchers and remain running.
+The manager socket is removed when its launcher exits; other agents remain running.
+Restart existing managers after updating: their running host controller retains
+the previous dispatcher until restarted.
 
 ## Dashboard
 

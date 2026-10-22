@@ -88,16 +88,15 @@ class CapabilityTests(unittest.TestCase):
         manager = {'run_id': RUN, 'mcps': ['playwright'], 'capabilities': ['mcp:playwright']}
         with patch.object(fen, 'pin_workspace') as pin, patch.object(fen, 'enabled_mcps', return_value=['playwright', 'gmail']):
             for name in ('github', 'docker', 'mcp:gmail'):
-                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Manager has not been granted'):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'limited to read and write'):
                     fen.management_request(manager, {'action': 'run', 'tool': 'codex', 'changes': [('add', name)]})
             pin.assert_not_called()
 
-    def test_management_client_uses_same_change_syntax(self):
-        with patch.object(client, 'request', return_value={'run_id': RUN, 'capabilities': []}) as request, \
-                redirect_stdout(io.StringIO()):
-            client.main(['patch', '-a', 'github', '-d', 'mcp:gmail', RUN])
-        self.assertEqual(request.call_args.args[0], {'action': 'patch', 'run_id': RUN,
-                                                   'changes': [('add', 'github'), ('drop', 'mcp:gmail')]})
+    def test_management_client_cannot_patch_capabilities(self):
+        with patch.object(client, 'request') as request, patch.object(sys, 'stderr', io.StringIO()):
+            with self.assertRaises(SystemExit):
+                client.main(['patch', '-a', 'docker', RUN])
+        request.assert_not_called()
 
     def test_missing_docker_socket_and_github_credentials_fail_clearly(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'DOCKER_SOCKET', Path(tmp) / 'absent'):
@@ -225,8 +224,9 @@ module['main']()
     def test_native_codex_accepts_generated_mcp_overrides(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
                 patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': []}), \
-                patch.object(os, 'chown'):
-            fen.register('codex', '/project', RUN, selected=['mcp:playwright'])
+                patch.object(os, 'chown'), patch.object(fen, 'custom_mcps', return_value={
+                    'custom-tools': {'type': 'stdio', 'command': 'python3', 'args': ['/workspace/server.py']}}):
+            fen.register('codex', '/project', RUN, manager=True, selected=['mcp:playwright', 'mcp:custom-tools'])
             config = Path(tmp) / 'runs' / RUN / 'config'
             read = Path.read_text
             def read_config(path, *args, **kwargs):
@@ -243,6 +243,8 @@ module['main']()
             self.assertEqual(result.returncode, 0, result.stderr)
             servers = {server['name']: server for server in json.loads(result.stdout)}
             self.assertTrue(servers['fen']['enabled'])
+            self.assertTrue(servers['fen_agents']['enabled'])
+            self.assertTrue(servers['custom-tools']['enabled'])
             self.assertTrue(servers['playwright']['enabled'])
             self.assertFalse(servers['gmail']['enabled'])
             self.assertFalse(servers['airtable']['enabled'])

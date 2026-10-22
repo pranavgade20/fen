@@ -43,17 +43,14 @@ manager_id = '20261020-120000-aaaaaaaa'; worker_id = '20261020-120000-bbbbbbbb'
 try:
     with fen.open_directory(project) as fd: fen.pin_workspace(fd, manager_id, project)
     fen.claim_workspace(manager_id)
-    def detached(*args, **kwargs):
-        (project / 'child').rename(project / 'moved')
-        (project / 'child').symlink_to(base / 'outside', target_is_directory=True)
-        fen.claim_workspace(worker_id)
-        fen.release_workspace(manager_id)
-        assert (fen.workspace_mount(worker_id) / 'sentinel').read_text() == 'original directory'
-        return type('Result', (), {'stdout': worker_id + '\\n'})()
-    with patch.object(fen, 'new_run_id', return_value=worker_id), patch.object(fen, 'operator_command', side_effect=detached):
-        result = fen.management_request({'run_id': manager_id, 'workspace': str(project), 'workspace_pinned': True},
-                                        {'action': 'run', 'tool': 'codex', 'workspace': '/workspace/child'})
-    assert result['run_id'] == worker_id
+    with fen.open_directory(fen.workspace_mount(manager_id), pathlib.Path('child')) as fd:
+        fen.pin_workspace(fd, worker_id, project / 'child')
+    (project / 'child').rename(project / 'moved')
+    (project / 'child').symlink_to(base / 'outside', target_is_directory=True)
+    fen.claim_workspace(worker_id)
+    fen.release_workspace(manager_id)
+    assert (fen.workspace_mount(worker_id) / 'sentinel').read_text() == 'original directory'
+
 finally:
     for run_id in (worker_id, manager_id): fen.release_workspace(run_id)
     shutil.rmtree(fen.STATE)

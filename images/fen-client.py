@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
-"""Fen management client. Authority comes from the manager-only Unix socket."""
+"""Read and write Fen agent terminals through the manager-only Unix socket."""
 import argparse
 import json
-from pathlib import Path
 import socket
 import sys
 
 MAX_INPUT = 1024 * 1024
 SOCKET_PATH = "/run/fen-management/fen.sock"
-
-
-class CapabilityChange(argparse.Action):
-    def __call__(self, parser, namespace, value, option_string=None):
-        changes = list(getattr(namespace, self.dest, None) or [])
-        changes.append(("add" if option_string in ("--add", "-a") else "drop", value))
-        setattr(namespace, self.dest, changes)
-
-
-def capability_options(parser):
-    parser.add_argument("--add", "-a", dest="changes", action=CapabilityChange, metavar="CAP")
-    parser.add_argument("--drop", "-d", dest="changes", action=CapabilityChange, metavar="CAP")
 
 
 def request(value):
@@ -44,28 +31,15 @@ def request(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    p = commands.add_parser("ls", help="List all agents for the operator account")
-    p.add_argument("--json", action="store_true")
-    p = commands.add_parser("run", help="Start a detached worker in this workspace")
-    p.add_argument("--workspace", default=str(Path.cwd()))
-    p.add_argument("--detach", action="store_true", help="Workers always start detached")
-    capability_options(p)
-    p.add_argument("tool", choices=("codex", "claude"))
-    p.add_argument("command", nargs=argparse.REMAINDER)
-    p = commands.add_parser("patch", help="Add or drop a running agent's capabilities")
-    capability_options(p)
-    p.add_argument("run_id")
     p = commands.add_parser("read", help="Capture terminal text")
-    p.add_argument("run_id")
+    p.add_argument("run_id", nargs="?", help="Omit to list agents")
     p.add_argument("--lines", type=int, default=200)
     p = commands.add_parser("write", help="Send and submit literal text")
     p.add_argument("run_id")
     p.add_argument("text", nargs="?")
-    p = commands.add_parser("kill", help="Stop an agent and its browser")
-    p.add_argument("run_id")
     args = parser.parse_args(argv)
     value = {"action": args.action}
-    if args.action in ("read", "write", "kill", "patch"):
+    if args.run_id is not None:
         value["run_id"] = args.run_id
     if args.action == "read":
         value["lines"] = args.lines
@@ -78,27 +52,10 @@ def main(argv=None):
         if text is not None and len(text.encode()) > MAX_INPUT:
             raise ValueError("Text exceeds 1 MiB")
         value["text"] = text
-    elif args.action == "run":
-        value.update(tool=args.tool, workspace=args.workspace, command=args.command)
-    if args.action in ("run", "patch") and args.changes:
-        value["changes"] = args.changes
     result = request(value)
-    if args.action == "ls":
-        if args.json:
-            print(json.dumps(result))
-        elif not result:
-            print("No active Fen agents.")
-        else:
-            print(f"{'ID':25} {'TOOL':7} {'ROLE':8} {'STATE':10} WORKSPACE")
-            for record in result:
-                role = "manager" if record.get("manager") else "worker"
-                print(f"{record['run_id']:25} {record['tool']:7} {role:8} {record['state']:10} {record['workspace']}")
-    elif args.action == "read":
-        print(result, end="")
-    elif args.action == "run":
-        print(result["run_id"])
-    elif args.action == "patch":
-        print("Patched " + result["run_id"] + ": " + (", ".join(result["capabilities"]) or "no capabilities"))
+    if args.action == "read":
+        print(result if isinstance(result, str) else json.dumps(result, indent=2),
+              end="" if isinstance(result, str) else "\n")
     return 0
 
 

@@ -142,51 +142,22 @@ class SessionTests(unittest.TestCase):
                     fen.management_request(manager, request)
         command.assert_not_called()
 
-    def test_manager_rejects_workspace_symlink_escape(self):
+    def test_workspace_resolution_rejects_symlink_escape(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "project"
             root.mkdir()
             (root / "escape").symlink_to(Path(tmp), target_is_directory=True)
-            with patch.object(fen, "workspace_mount", return_value=root), self.assertRaisesRegex(ValueError, "symlinks"):
-                fen.management_request({"workspace": str(root), "run_id": RUN, "workspace_pinned": True}, {
-                    "action": "run", "tool": "codex", "workspace": "/workspace/escape"})
+            with self.assertRaisesRegex(ValueError, "symlinks"):
+                with fen.open_directory(root, Path('escape')):
+                    self.fail('symlink was followed')
 
-    def test_manager_pins_workspace_before_detached_startup(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "project"
-            workspace = root / "child"
-            workspace.mkdir(parents=True)
-            outside = Path(tmp) / "outside"
-            outside.mkdir()
-            expected = workspace.stat().st_ino
-            pinned = []
-
-            def pin(fd, run_id, display):
-                workspace.rename(root / "moved")
-                workspace.symlink_to(outside, target_is_directory=True)
-                self.assertEqual(os.fstat(fd).st_ino, expected)
-                self.assertNotEqual(os.fstat(fd).st_ino, workspace.stat().st_ino)
-                pinned.append(os.dup(fd))
-
-            def launch(*args, **kwargs):
-                # Startup only receives an opaque pin, never the swapped path.
-                self.assertNotIn(str(workspace), args)
-                self.assertEqual(os.fstat(pinned[0]).st_ino, expected)
-                return subprocess.CompletedProcess([], 0, RUN + "\n")
-
-            try:
-                with patch.object(fen, "workspace_mount", return_value=root), \
-                        patch.object(fen, "new_run_id", return_value=RUN), \
-                        patch.object(fen, "pin_workspace", side_effect=pin), \
-                        patch.object(fen, "operator_command", side_effect=launch) as run:
-                    result = fen.management_request({"workspace": str(root), "run_id": RUN, "workspace_pinned": True}, {
-                        "action": "run", "tool": "claude", "workspace": "/workspace/child", "command": ["prompt ; '$x'"]})
-                self.assertEqual(result, {"run_id": RUN})
-                self.assertEqual(run.call_args.args[-8:], (
-                    "run", "--detach", "--run-id", RUN, "--workspace-pin", RUN, "claude", "prompt ; '$x'"))
-            finally:
-                for fd in pinned:
-                    os.close(fd)
+    def test_manager_cannot_start_workers_even_in_its_workspace(self):
+        with patch.object(fen, 'pin_workspace') as pin, patch.object(fen, 'operator_command') as launch:
+            with self.assertRaisesRegex(ValueError, 'limited to read and write'):
+                fen.management_request({'workspace': '/project'},
+                                       {'action': 'run', 'tool': 'codex', 'workspace': '/workspace'})
+        pin.assert_not_called()
+        launch.assert_not_called()
 
     def test_pinned_startup_never_resolves_original_workspace(self):
         with patch.object(fen.shutil, "which", return_value="tmux"), \
@@ -236,17 +207,12 @@ class SessionTests(unittest.TestCase):
                 client.main(["write", RUN])
             self.assertEqual(request.call_args.args[0]["text"], "piped\ntext\n")
 
-    def test_management_client_returns_worker_id_and_json_listing(self):
-        with patch.object(client, "request", return_value={"run_id": RUN}) as request, \
+    def test_management_client_lists_agents_with_read(self):
+        with patch.object(client, "request", return_value=[{"run_id": RUN}]) as request, \
                 redirect_stdout(io.StringIO()) as out:
-            client.main(["run", "--workspace", "/workspace/subdir", "codex", "hello"])
-        self.assertEqual(out.getvalue(), RUN + "\n")
-        self.assertEqual(request.call_args.args[0], {
-            "action": "run", "tool": "codex", "workspace": "/workspace/subdir", "command": ["hello"]})
-        with patch.object(client, "request", return_value=[{"run_id": RUN}]), \
-                redirect_stdout(io.StringIO()) as out:
-            client.main(["ls", "--json"])
+            client.main(["read"])
         self.assertEqual(json.loads(out.getvalue()), [{"run_id": RUN}])
+        self.assertEqual(request.call_args.args[0], {'action': 'read', 'lines': 200})
 
     def test_entrypoint_gives_management_instructions_only_to_managers(self):
         entrypoint = Path(__file__).parents[1] / "images/entrypoint.py"
@@ -279,7 +245,7 @@ class SessionTests(unittest.TestCase):
             directory.mkdir(parents=True)
             path = directory / "fen.sock"
             with fen.management_server({"manager": True, "run_id": RUN}):
-                for action, ok in (("ls", True), ("secret", False)):
+                for action, ok in (("read", True), ("secret", False)):
                     with socket.socket(socket.AF_UNIX) as connection:
                         connection.connect(str(path))
                         connection.sendall(json.dumps({"action": action}).encode() + b"\n")

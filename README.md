@@ -62,23 +62,21 @@ has died and whose container is gone is marked `stale`; clean it up with
 `fen kill RUN_ID` or `sudo fen gc`. Docker query failures are reported as errors.
 `ls --json` also includes the current capabilities and whether the launcher is alive.
 
-`manage` starts the same isolated agent with instructions and a `fen` client
-that can list, start, read, write to, and kill **all Fen agents for the operator
-account**, including existing runs. Workers started by a manager always run
-detached. Their workspace must be within the manager's `/workspace`; use
-container paths with `fen run --workspace`. Exiting the manager leaves workers
-running.
+`manage` starts the same isolated agent with a `fen_agents` MCP exposing exactly
+**read** and **write** for all Fen agents belonging to the operator account.
+`read()` lists agents; `read(run_id="RUN_ID")` captures a terminal;
+`write(run_id="RUN_ID", text="...")` submits text. The container's `fen read`
+and `fen write` commands use the same interface.
 
-Manager worker paths must use real directories; symlink components are rejected.
+Only manager containers receive the Unix socket. The host rejects every other
+operation on that socket, including capability patches, worker startup and
+container removal. Managers cannot grant Docker access through this interface.
+Use the host CLI to start, stop or patch agents. Exiting a manager leaves other
+agents running.
+
 Fen pins each workspace directory before startup, so renaming or replacing its
 path cannot redirect a detached worker to another host directory. Pins are
 released after the containers stop; `sudo fen gc` also reclaims abandoned pins.
-
-Only management containers receive a Unix socket to a host controller that
-exposes these operations. Ordinary workers have no management socket. Managers
-receive no Docker or GitHub access by default. They can grant workers only
-capabilities they hold themselves; workers inherit the manager's MCP defaults,
-and Docker/GitHub access requires an explicit addition for each worker.
 
 ## Capabilities
 
@@ -100,7 +98,7 @@ Flags are repeatable and applied in order. `-a` means `--add`, and `-d` means
 `--drop`; use `--detach` to start a background session. `patch` changes the
 current set, while `run` and `manage` start from the default set.
 
-* `mcp:NAME`: enable or disable a configured MCP. Names are `playwright`,
+* `mcp:NAME`: enable or disable a configured MCP. Built-in names are `playwright`,
   `openaiDeveloperDocs`, `gmail`, `missive`, `airtable`, and `fireflies`.
   Credential-backed MCPs must be configured on the host first. The default
   includes Playwright, OpenAI developer docs, and every MCP with configured
@@ -152,6 +150,83 @@ container.
 | `~/.claude-docker` | `/home/claude/.claude` |
 | Current project directory | `/workspace` |
 | Per-run browser output | `/artifacts`, read-only in the agent |
+
+## Register custom MCPs
+
+Run these commands as the operator on the host; registration needs no sudo:
+
+```sh
+# Claude-style HTTP setup; Codex's --url form also works.
+fen mcp add --transport http issues https://example.com/mcp
+fen mcp add issues --url https://example.com/mcp --header "Authorization: Bearer $TOKEN"
+fen mcp add --transport stdio --env API_KEY="$TOKEN" local-tools -- npx -y example-mcp-server
+
+fen mcp list
+fen mcp get issues
+fen mcp get issues --json
+fen mcp add-json another '{"type":"http","url":"https://example.com/mcp"}'
+fen mcp remove another
+
+fen run --add mcp:issues codex
+fen manage --add mcp:local-tools claude
+fen patch --add mcp:issues RUN_ID
+fen patch --drop mcp:issues RUN_ID
+```
+
+Definitions are saved with mode `0600` in `~/.fen/mcp.json`, using the familiar
+[`mcpServers` format](https://code.claude.com/docs/en/mcp):
+
+```json
+{
+  "mcpServers": {
+    "issues": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": {"Authorization": "Bearer ..."}
+    },
+    "local-tools": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "example-mcp-server"],
+      "env": {"API_KEY": "..."}
+    }
+  }
+}
+```
+
+Registration makes a custom MCP available; it does **not** enable it by default.
+Repeat `fen mcp add` to replace a definition, paste an entry with `add-json`, or
+edit the JSON directly. `--transport` / `-t` accepts `http` or `stdio`;
+`--header` / `-H` and `--env` / `-e` are repeatable. Transport is inferred when
+omitted, so `fen mcp add NAME URL` still works. Everything after `--` belongs
+to the stdio command.
+
+`list` and `get` show saved custom definitions without connecting to servers.
+Their normal output masks header and environment values; `--json` includes the
+full configuration. `list --json` emits an `mcpServers` object, while
+`get NAME --json` emits an entry accepted by `add-json NAME JSON`.
+
+Changes apply on the next run or capability patch. Removing a saved definition
+prevents new grants; existing agents retain their snapshot until explicitly
+dropped with `fen patch --drop mcp:NAME RUN_ID`. Names cannot replace built-in
+MCPs, `fen`, or `fen_agents`. Headers and environment values are stored literally.
+
+HTTP endpoints use Streamable HTTP through Fen's audited gateway, with the
+existing public-destination and port 80/443 restrictions. Header credentials
+stay outside agent mounts. Legacy SSE transport and interactive OAuth login
+are not implemented for custom definitions.
+
+Stdio commands run **inside the agent container**, using container paths and
+installed tools. Native clients use a stdio wrapper; providers added during a
+conversation are also available through the stable `fen` MCP's `list_tools`
+and `call_tool`. Dropping a stdio grant stops the processes launched by these
+wrappers. Those processes share the agent's filesystem and authority; dropping
+a grant cannot undo work or revoke credentials already copied by the agent.
+The host catalog is never mounted into agents.
+
+Update the installed runtime and rebuild the agent/gateway images with
+`fen update` before using these features. Start new managers to receive the
+read/write-only interface; already-running controllers retain their old code.
 
 ## Dashboard
 
@@ -329,7 +404,7 @@ This is Docker isolation on a shared kernel. Browser Chromium currently runs wit
 
 ## MCPs
 
-All clients see MCP endpoints through `http://gateway:8081/mcp/<name>`. Agents receive only their temporary gateway key. The following integrations are included:
+Built-in and custom HTTP MCPs use `http://gateway:8081/mcp/<name>`. Agents receive their temporary gateway key. Custom stdio MCPs run locally inside the agent. The following integrations are included:
 
 | MCP | Runtime / credentials |
 | --- | --- |

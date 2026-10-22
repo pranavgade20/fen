@@ -2,6 +2,9 @@
 import http.client
 import json
 from pathlib import Path
+import re
+import runpy
+import signal
 import sys
 import uuid
 
@@ -19,14 +22,62 @@ TOOLS = [
          "server": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "object"}},
          "required": ["server", "name", "arguments"], "additionalProperties": False}},
 ]
+MANAGER_TOOLS = [
+    {'name': 'read', 'description': 'Read an agent terminal. Omit run_id to list agents for this operator.',
+     'inputSchema': {'type': 'object', 'properties': {
+         'run_id': {'type': 'string'}, 'lines': {'type': 'integer', 'minimum': 1, 'maximum': 10000}},
+         'additionalProperties': False}},
+    {'name': 'write', 'description': 'Paste literal text into an agent terminal and submit Enter. '
+     'Confirms terminal delivery, not task completion; read before retrying uncertain delivery.',
+     'inputSchema': {'type': 'object', 'properties': {'run_id': {'type': 'string'}, 'text': {'type': 'string'}},
+                     'required': ['run_id', 'text'], 'additionalProperties': False}},
+]
+
+
+class ManagerBridge:
+    def __init__(self, request=None):
+        source = Path(__file__).with_name('fen-client.py')
+        self.request = request or runpy.run_path(str(source if source.exists() else '/usr/local/bin/fen'))['request']
+
+    def handle(self, request):
+        method, params = request.get('method'), request.get('params', {})
+        if method == 'initialize':
+            return {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}},
+                    'serverInfo': {'name': 'fen_agents', 'version': '1'}}
+        if method == 'ping':
+            return {}
+        if method == 'tools/list':
+            return {'tools': MANAGER_TOOLS}
+        if method != 'tools/call' or not isinstance(params, dict) or params.get('name') not in ('read', 'write'):
+            raise ValueError('Manager tools are limited to read and write')
+        args = params.get('arguments', {})
+        fields = {'run_id', 'lines'} if params['name'] == 'read' else {'run_id', 'text'}
+        if not isinstance(args, dict) or set(args) - fields:
+            raise ValueError('Invalid manager tool arguments')
+        value = self.request({'action': params['name'], **args})
+        return {'content': [{'type': 'text', 'text': value if isinstance(value, str) else json.dumps(value)}]}
+
+    def close(self):
+        pass
 
 
 class Bridge:
     def __init__(self, config=Path('/run/fen/client.json'), host='gateway', port=8081):
         self.config, self.host, self.port = Path(config), host, port
         self.sessions = {}
+        self.processes = {}
+
+    def close(self):
+        for process in self.processes.values():
+            process.close()
+        self.processes.clear()
 
     def exchange(self, server, method, params, config, notification=False):
+        if server in config.get('servers', {}):
+            if server not in self.processes:
+                Session = runpy.run_path(str(Path(__file__).with_name('mcp_stdio.py')))['Session']
+                self.processes[server] = Session(self.config, server)
+            return self.processes[server].exchange(method, params, notification)
         ident = uuid.uuid4().hex
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if not notification:
@@ -83,13 +134,15 @@ class Bridge:
         if not isinstance(server, str) or server not in config['mcps']:
             raise ValueError('MCP is not granted; use list_tools to see current grants')
         # Never permit a path supplied by the caller, even with a malformed config.
-        if not server.isidentifier():
+        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,63}', server):
             raise ValueError('Invalid MCP name')
         if server not in self.sessions:
-            self.exchange(server, 'initialize', {
+            result = self.exchange(server, 'initialize', {
                 'protocolVersion': '2025-03-26', 'capabilities': {},
                 'clientInfo': {'name': 'fen-live-capabilities', 'version': '1'}}, config)
             self.exchange(server, 'notifications/initialized', {}, config, notification=True)
+            if server in self.processes:
+                self.sessions[server] = (None, result.get('protocolVersion'))
         return self.exchange(server, method, params, config)
 
     def handle(self, request):
@@ -106,6 +159,12 @@ class Bridge:
         if method != 'tools/call':
             raise ValueError('Unsupported method')
         config = json.loads(self.config.read_text())
+        for name, process in list(self.processes.items()):
+            if (process.closed.is_set() or name not in config['mcps']
+                    or config.get('servers', {}).get(name) != process.entry):
+                process.close()
+                del self.processes[name]
+                self.sessions.pop(name, None)
         self.sessions = {name: value for name, value in self.sessions.items() if name in config['mcps']}
         args = params.get('arguments', {})
         if not isinstance(args, dict):
@@ -124,7 +183,14 @@ class Bridge:
 
 
 def main():
-    bridge = Bridge()
+    bridge = ManagerBridge() if sys.argv[1:] == ['--manage'] else Bridge()
+    try:
+        serve(bridge)
+    finally:
+        bridge.close()
+
+
+def serve(bridge):
     while line := sys.stdin.buffer.readline(LIMIT + 1):
         if len(line) > LIMIT:
             raise ValueError('MCP input exceeds 32 MiB')
@@ -143,4 +209,8 @@ def main():
 
 
 if __name__ == '__main__':
+    def interrupted(signum, frame):
+        raise SystemExit(128 + signum)
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, interrupted)
     main()

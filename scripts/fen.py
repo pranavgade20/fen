@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / "host.json"
@@ -33,8 +34,22 @@ CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
 MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive")
-CAPABILITIES = ("docker", "github", *("mcp:" + name for name in MCP_NAMES))
 DOCKER_SOCKET = Path("/var/run/docker.sock")
+MCP_CONFIG = runpy.run_path(str(ROOT / 'scripts/mcp_config.py'))
+
+
+def custom_mcps():
+    path = Path(CFG.get('home', Path.home())) / '.fen/mcp.json'
+    if os.geteuid() == 0 and CFG.get('user'):
+        # User-controlled paths must not turn the privileged launcher into a
+        # reader of root-only files, including through directory symlinks.
+        try:
+            result = operator_command('/usr/bin/python3', '-I', ROOT / 'scripts/mcp_config.py', path,
+                                      capture_output=True, text=True)
+        except subprocess.CalledProcessError:
+            raise ValueError('Cannot read MCP catalog; check ~/.fen/mcp.json and its permissions') from None
+        return json.loads(result.stdout)
+    return MCP_CONFIG['read'](path)
 
 
 class CapabilityChange(argparse.Action):
@@ -47,7 +62,7 @@ class CapabilityChange(argparse.Action):
 def capability_options(parser):
     for name, short in (("add", "a"), ("drop", "d")):
         parser.add_argument("--" + name, "-" + short, dest="changes", action=CapabilityChange,
-                            choices=CAPABILITIES, metavar="CAP", help=name.capitalize() +
+                            metavar="CAP", help=name.capitalize() +
                             " docker, github, or mcp:NAME (repeatable; applied in order)")
 
 
@@ -59,12 +74,14 @@ def select_capabilities(changes, current=None, allowed=None):
     selected = set(current if current is not None else ("mcp:" + name for name in enabled_mcps()))
     if not isinstance(changes, (list, tuple)) or len(changes) > 128:
         raise ValueError("Expected a list of capability changes (at most 128)")
-    available = {"mcp:" + name for name in enabled_mcps()} | {"docker", "github"}
+    custom = custom_mcps()
+    available = {"mcp:" + name for name in [*enabled_mcps(), *custom]} | {"docker", "github"}
+    known = available | {"mcp:" + name for name in MCP_NAMES}
     for change in changes:
         if not isinstance(change, (list, tuple)) or len(change) != 2:
             raise ValueError("Expected add/drop capability pairs")
         action, name = change
-        if action not in ("add", "drop") or name not in CAPABILITIES:
+        if action not in ("add", "drop") or not isinstance(name, str) or name not in known | set(current or []):
             raise ValueError("Unknown capability change: " + str(change))
         if action == "add":
             if allowed is not None and name not in allowed:
@@ -364,61 +381,15 @@ def management_request(manager, request):
     if not isinstance(request, dict):
         raise ValueError("Expected a JSON object")
     action = request.get("action")
-    if action == "ls":
-        return agent_list()
+    fields = {"action", "run_id", "lines"} if action == "read" else {"action", "run_id", "text"}
+    if action not in ("read", "write") or set(request) - fields:
+        raise ValueError("Manager access is limited to read and write")
     if action == "read":
-        return read_agent(request.get("run_id"), request.get("lines", 200))
-    if action == "write":
-        write_agent(request.get("run_id"), request.get("text"))
-        return {"delivered": True}
-    if action == "kill":
-        kill_agent(request.get("run_id"))
-        return {"stopped": True}
-    if action == "patch":
-        return patch_agent(request.get("run_id"), request.get("changes", []), manager["run_id"])
-    if action == "run":
-        tool, argv = request.get("tool"), request.get("command", [])
-        if tool not in ("codex", "claude") or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
-            raise ValueError("Expected codex or claude and an argument list")
-        changes = request.get("changes", [])
-        # A manager can delegate only capabilities it currently holds. Host
-        # capabilities are opt-in for each worker, even when its manager has them.
-        grants = capabilities(manager) if "mcps" in manager else ["mcp:" + m for m in enabled_mcps()]
-        defaults = ["mcp:" + m for m in enabled_mcps()]
-        selected = select_capabilities(changes, set(defaults) & set(grants), grants)
-        worker_changes = [("drop", name) for name in defaults if name not in selected]
-        worker_changes += [("add", name) for name in selected if name not in defaults]
-        # Container paths refer only to the manager's workspace. Never accept
-        # arbitrary host paths or mounts from a management client.
-        workspace_path = request.get("workspace", "/workspace")
-        if not isinstance(workspace_path, str):
-            raise ValueError("Expected a workspace path")
-        path = Path(workspace_path)
-        if not path.is_absolute():
-            path = Path("/workspace") / path
-        if not path.is_relative_to("/workspace") or ".." in path.parts:
-            raise ValueError("Worker workspaces must be inside /workspace")
-        if not manager.get("workspace_pinned"):
-            raise ValueError("Restart this manager to enable confined worker startup")
-        relative = path.relative_to("/workspace")
-        run_id = new_run_id()
-        # The root is the manager's actual mounted directory, not its original
-        # pathname. Pin the child inode before crossing the detached launcher.
-        with open_directory(workspace_mount(manager["run_id"]), relative) as fd:
-            pin_workspace(fd, run_id, Path(manager["workspace"]) / relative)
-        try:
-            result = operator_command(*controller_args(["run", "--detach", "--run-id", run_id,
-                                      "--workspace-pin", run_id, *capability_flags(worker_changes),
-                                      tool, *argv]), capture_output=True, text=True)
-            if result.stdout.strip() != run_id:
-                raise RuntimeError("Worker startup did not return its run ID")
-        except BaseException:
-            with locked():
-                if (workspace_mount(run_id).parent / "pending.json").exists():
-                    release_workspace(run_id)
-            raise
-        return {"run_id": run_id}
-    raise ValueError("Manager commands are limited to ls, run, patch, read, write, and kill")
+        if request.get("run_id") is None:
+            return agent_list()
+        return read_agent(request["run_id"], request.get("lines", 200))
+    write_agent(request.get("run_id"), request.get("text"))
+    return {"delivered": True}
 
 
 @contextmanager
@@ -487,19 +458,48 @@ def prepare_capabilities(selected):
 def write_client_config(record):
     directory = STATE / "runs" / record["run_id"] / "config"
     token = (STATE / "secrets/agents" / record["run_id"]).read_text().strip()
-    atomic(directory / "client.json", {"token": token, "mcps": record["mcps"],
+    catalog = custom_mcps()
+    # Removing a catalog entry affects future grants. Existing runs retain
+    # their snapshot until the operator drops that capability explicitly.
+    definitions = {**load(directory.parent / 'custom-mcps.json', {}), **catalog}
+    missing = set(record['mcps']) - set(MCP_NAMES) - set(definitions)
+    if missing:
+        raise ValueError('MCP definition missing; restore it or drop its capability: ' + ', '.join(sorted(missing)))
+    custom = {name: definitions[name] for name in record["mcps"] if name in definitions}
+    # The complete snapshot stays outside agent mounts. Only stdio definitions
+    # need to enter the agent; remote headers remain with the gateway.
+    atomic(directory.parent / "custom-mcps.json", custom)
+    local = {name: entry for name, entry in custom.items() if entry['type'] == 'stdio'}
+    atomic(directory / "client.json", {"token": token, "mcps": record["mcps"], "servers": local,
            "capabilities": capabilities(record), "manager": record.get("manager", False)}, 0o644)
-    servers = {m: {"type": "http", "url": "http://gateway:8081/mcp/" + m,
-                   "headers": {"X-Agent-Key": token}} for m in record["mcps"]}
-    # Stable discovery/call tools work even in clients that cache native MCP
-    # tool catalogs. Keep the individual entries for ordinary startup discovery.
-    servers["fen"] = {"command": "python3", "args": ["/usr/local/lib/fen/mcp.py"]}
+    adapter = {"command": "python3", "args": ["/usr/local/lib/fen/mcp.py"]}
+    servers = {"fen": adapter}
+    if record.get('manager'):
+        servers['fen_agents'] = {**adapter, 'args': [*adapter['args'], '--manage']}
+    toml_servers = {name: {**entry, 'enabled': True} for name, entry in servers.items()}
+    for name in sorted(set(MCP_NAMES) | set(catalog) | set(record['mcps'])):
+        enabled = name in record['mcps']
+        if name in local:
+            entry = {"command": "python3", "args": ["/usr/local/lib/fen/mcp_stdio.py", name]}
+            codex = entry
+        else:
+            url = "http://gateway:8081/mcp/" + name
+            entry = {"type": "http", "url": url, "headers": {"X-Agent-Key": token}}
+            codex = {"url": url, "env_http_headers": {"X-Agent-Key": "FEN_MCP_TOKEN"}}
+        if enabled:
+            servers[name] = entry
+        toml_servers[name] = {**codex, 'enabled': enabled}
     atomic(directory / "mcp.json", {"mcpServers": servers}, 0o644)
-    toml = ['[mcp_servers.fen]', 'enabled = true', 'command = "python3"', 'args = ["/usr/local/lib/fen/mcp.py"]']
-    for name in MCP_NAMES:
-        toml += ["", "[mcp_servers." + name + "]", 'enabled = ' + str(name in record["mcps"]).lower(),
-                 'url = "http://gateway:8081/mcp/' + name + '"',
-                 'env_http_headers = {"X-Agent-Key" = "FEN_MCP_TOKEN"}']
+    toml = []
+    for name, entry in toml_servers.items():
+        toml.append('[mcp_servers.' + json.dumps(name) + ']')
+        for key, value in entry.items():
+            if isinstance(value, dict):
+                value = '{' + ', '.join(json.dumps(k) + '=' + json.dumps(v) for k, v in value.items()) + '}'
+            else:
+                value = json.dumps(value)
+            toml.append(key + ' = ' + value)
+        toml.append('')
     atomic(directory / "mcp.toml", "\n".join(toml) + "\n", 0o644)
 
 
@@ -522,8 +522,8 @@ def capability_server(record, token=None):
                 if current is None:
                     raise ValueError("Run is no longer active")
                 updated = {**current, "capabilities": selected,
-                           "mcps": [name for name in MCP_NAMES if "mcp:" + name in selected]}
-                paths = [STATE / "registry.json", STATE / "config/gateway.json", directory / "run.json",
+                           "mcps": [name[4:] for name in selected if name.startswith("mcp:")]}
+                paths = [STATE / "registry.json", STATE / "config/gateway.json", directory / "run.json", directory / "custom-mcps.json",
                          *(directory / "config" / name for name in
                            ("client.json", "mcp.json", "mcp.toml", "github-token"))]
                 previous = {path: (path.read_text(), path.stat().st_mode & 0o777, path.stat().st_uid)
@@ -535,8 +535,8 @@ def capability_server(record, token=None):
                         (directory / "config/github-token").unlink(missing_ok=True)
                     registry[record["run_id"]] = updated
                     atomic(STATE / "registry.json", registry)
-                    render_registry()
                     write_client_config(updated)
+                    render_registry()
                     atomic(directory / "run.json", updated)
                 except BaseException:
                     for path, content in previous.items():
@@ -686,8 +686,16 @@ def render_registry():
     for record in load(STATE / "registry.json", {}).values():
         common = {k: record[k] for k in ("run_id", "tool")}
         common["name"] = record["run_id"]
+        routes = {}
+        custom = load(STATE / 'runs' / record['run_id'] / 'custom-mcps.json', {})
+        for name, entry in custom.items():
+            if entry['type'] == 'http':
+                url = urlsplit(entry['url'])
+                routes[name] = {'host': url.hostname, 'port': url.port or (443 if url.scheme == 'https' else 80),
+                                'scheme': url.scheme, 'path': (url.path or '/') + ('?' + url.query if url.query else ''),
+                                'headers': entry.get('headers', {})}
         clients[record["agent_ip"]] = {**common, "role": "agent", "browser_ip": record["browser_ip"],
-                                       "mcps": record["mcps"]}
+                                       "mcps": record["mcps"], "custom_mcps": routes}
         clients[record["browser_ip"]] = {**common, "role": "browser"}
     atomic(STATE / "config/gateway.json", {
         "clients": clients, "blocked_networks": CFG["blocked_networks"],
@@ -901,7 +909,7 @@ WantedBy=multi-user.target
 
 def validate_workspace(path, home, uid):
     path, home = Path(path).resolve(strict=True), Path(home).resolve(strict=True)
-    forbidden = [home, Path("/"), ROOT, STATE, home / ".ssh",
+    forbidden = [home, Path("/"), ROOT, STATE, home / ".ssh", home / '.fen',
                  *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker"))]
     if path == home or home.is_relative_to(path):
         raise ValueError("Run inside a project directory, not your home or one of its parents")
@@ -1075,7 +1083,7 @@ def register(tool, workspace, run_id=None, backend=None, manager=False, workspac
         selected = select_capabilities([]) if selected is None else selected
         record = dict(run_id=name, tool=tool, slot=slot, agent_ip=CFG["prefix"] + "." + str(20 + slot),
                       browser_ip=CFG["prefix"] + "." + str(128 + slot),
-                      mcps=[m for m in MCP_NAMES if "mcp:" + m in selected],
+                      mcps=[name[4:] for name in selected if name.startswith("mcp:")],
                       capabilities=selected, live_capabilities=True, phase="starting",
                       started=time.time(), workspace=str(workspace), launcher_pid=os.getpid(),
                       launcher_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
@@ -1131,6 +1139,7 @@ def unregister(record):
         (STATE / "secrets/agents" / record["run_id"]).unlink(missing_ok=True)
         directory = STATE / "runs" / record["run_id"]
         shutil.rmtree(directory / "config", ignore_errors=True)  # root-owned, mounted read-only
+        (directory / 'custom-mcps.json').unlink(missing_ok=True)
         atomic(directory / "run.json", {**record, "ended": time.time()})
 
 
@@ -1212,8 +1221,16 @@ def up():
 def main(argv=None):
     global CFG, STATE
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == 'mcp':
+        # Catalog edits need neither initialization nor privilege. With sudo,
+        # write as its invoking user so files and commands stay user-owned.
+        if os.geteuid() == 0 and os.environ.get('SUDO_UID', '0') != '0':
+            user = pwd.getpwuid(int(os.environ['SUDO_UID']))
+            return os.execvp('runuser', ['runuser', '-u', user.pw_name, '--', *controller_args(argv)])
+        return MCP_CONFIG['main'](argv[1:])
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="action", required=True)
+    sub.add_parser("mcp", help="Manage MCP definitions in ~/.fen/mcp.json")
     p = sub.add_parser("init")
     p.add_argument("--user", required=True)
     p.add_argument("--state", type=Path, default=STATE)
@@ -1226,7 +1243,7 @@ def main(argv=None):
     p = sub.add_parser("dashboard", help="Open the live agent and request dashboard")
     p.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
     for name in ("run", "manage"):
-        p = sub.add_parser(name, help="Start an agent" if name == "run" else "Start an agent with Fen management access")
+        p = sub.add_parser(name, help="Start an agent" if name == "run" else "Start an agent with read/write access to Fen agents")
         p.add_argument("--workspace", type=Path)
         mode = p.add_mutually_exclusive_group()
         mode.add_argument("--foreground", action="store_true",
