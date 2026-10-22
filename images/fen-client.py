@@ -10,6 +10,18 @@ MAX_INPUT = 1024 * 1024
 SOCKET_PATH = "/run/fen-management/fen.sock"
 
 
+class CapabilityChange(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        changes = list(getattr(namespace, self.dest, None) or [])
+        changes.append(("add" if option_string in ("--add", "-a") else "drop", value))
+        setattr(namespace, self.dest, changes)
+
+
+def capability_options(parser):
+    parser.add_argument("--add", "-a", dest="changes", action=CapabilityChange, metavar="CAP")
+    parser.add_argument("--drop", "-d", dest="changes", action=CapabilityChange, metavar="CAP")
+
+
 def request(value):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(45)
@@ -36,9 +48,13 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = commands.add_parser("run", help="Start a detached worker in this workspace")
     p.add_argument("--workspace", default=str(Path.cwd()))
-    p.add_argument("--detach", "-d", action="store_true", help="Workers always start detached")
+    p.add_argument("--detach", action="store_true", help="Workers always start detached")
+    capability_options(p)
     p.add_argument("tool", choices=("codex", "claude"))
     p.add_argument("command", nargs=argparse.REMAINDER)
+    p = commands.add_parser("patch", help="Add or drop a running agent's capabilities")
+    capability_options(p)
+    p.add_argument("run_id")
     p = commands.add_parser("read", help="Capture terminal text")
     p.add_argument("run_id")
     p.add_argument("--lines", type=int, default=200)
@@ -49,7 +65,7 @@ def main(argv=None):
     p.add_argument("run_id")
     args = parser.parse_args(argv)
     value = {"action": args.action}
-    if args.action in ("read", "write", "kill"):
+    if args.action in ("read", "write", "kill", "patch"):
         value["run_id"] = args.run_id
     if args.action == "read":
         value["lines"] = args.lines
@@ -64,6 +80,8 @@ def main(argv=None):
         value["text"] = text
     elif args.action == "run":
         value.update(tool=args.tool, workspace=args.workspace, command=args.command)
+    if args.action in ("run", "patch") and args.changes:
+        value["changes"] = args.changes
     result = request(value)
     if args.action == "ls":
         if args.json:
@@ -79,6 +97,8 @@ def main(argv=None):
         print(result, end="")
     elif args.action == "run":
         print(result["run_id"])
+    elif args.action == "patch":
+        print("Patched " + result["run_id"] + ": " + (", ".join(result["capabilities"]) or "no capabilities"))
     return 0
 
 

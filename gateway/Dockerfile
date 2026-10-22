@@ -1,5 +1,5 @@
 FROM mitmproxy/mitmproxy:12.2.3
-COPY gateway.py /app/gateway.py
+COPY gateway.py llm.py /app/
 COPY health.py /app/health.py
 USER 1000:1000
 ENTRYPOINT ["mitmdump"]

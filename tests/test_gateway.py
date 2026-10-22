@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 os.environ['GATEWAY_TESTING']='1'
 spec=importlib.util.spec_from_file_location('gateway',Path(__file__).parents[1]/'gateway/gateway.py')
 gateway=importlib.util.module_from_spec(spec);spec.loader.exec_module(gateway)
-from mitmproxy import http
+from mitmproxy import http, websocket
 from mitmproxy.test import tflow
 
 
@@ -25,6 +25,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                         '172.30.80.100':{'name':'a','run_id':'run-a','tool':'codex','role':'browser'}},
              'mcps':{'gmail':{'host':'172.30.80.3','port':8443,'scheme':'https','path':'/mcp','internal':True,'secret':'gmail-mcp-key'}}}
         self.g=gateway.Gateway(cfg,log);self.g.secrets=Path(self.temp.name)
+        self.g.llm_directory=Path(self.temp.name)/'llm'
         (self.g.secrets/'agents').mkdir();(self.g.secrets/'agents/a').write_text('agent-key')
         (self.g.secrets/'openai-key').write_text('provider-secret')
         (self.g.secrets/'gmail-mcp-key').write_text('gmail-secret')
@@ -45,6 +46,59 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(f.request.scheme,'https')
         self.assertNotIn('agent-key',self.output.getvalue());self.assertNotIn('provider-secret',self.output.getvalue())
 
+    async def test_only_model_calls_capture_bodies_and_report_server_tokens(self):
+        health = self.flow('/health')
+        await self.g.requestheaders(health)
+        self.assertIsNone(health.metadata['fen_llm_kind'])
+        self.assertNotIn(health.id, self.g.llm_calls)
+        f = self.flow()
+        await self.g.requestheaders(f)
+        body = b'{"model":"test-model","input":"actual prompt","stream":true}'
+        self.assertEqual(f.request.stream(body) + f.request.stream(b''), body)
+        f.response = http.Response.make(200, b'', {'content-type': 'text/event-stream'})
+        self.g.responseheaders(f)
+        data = (b'data: {"type":"response.output_text.delta","delta":"actual output"}\n\n'
+                b'data: {"type":"response.completed","response":{"usage":{"input_tokens":42,"output_tokens":6}}}\n\n')
+        self.assertEqual(f.response.stream(data) + f.response.stream(b''), data)
+        self.g.response(f)
+        capture = json.loads((self.g.llm_directory / (f.id + '.json')).read_text())
+        self.assertEqual(capture['request']['input'], 'actual prompt')
+        self.assertEqual(capture['output'][0]['text'], 'actual output')
+        self.assertEqual(capture['usage'], {'input_tokens': 42, 'output_tokens': 6})
+        self.assertNotIn(f.id, self.g.llm_calls)
+        events = [json.loads(line) for line in self.output.getvalue().splitlines()]
+        self.assertIsNone(next(e for e in events if e['flow_id'] == health.id and e['event'] == 'request')['llm'])
+        self.assertTrue(any(e.get('model') == 'test-model' for e in events))
+        self.assertNotIn('actual prompt', self.output.getvalue())  # index stays small; payload lives separately
+
+    async def test_websocket_calls_are_separate_and_warmups_are_excluded(self):
+        f = self.flow('/backend-api/codex/responses', 8080)
+        f.request.method, f.request.host, f.request.port, f.request.scheme = 'GET', 'chatgpt.com', 443, 'https'
+        f.request.headers['upgrade'] = 'websocket'
+        await self.g.requestheaders(f)
+        self.assertTrue(f.metadata['fen_llm_websocket'])
+        f.websocket = websocket.WebSocketData()
+        def send(from_client, value):
+            raw = json.dumps(value).encode()
+            message = websocket.WebSocketMessage(1, from_client, raw)
+            f.websocket.messages.append(message)
+            self.g.websocket_message(f)
+            self.assertEqual(message.content, raw)
+            self.assertFalse(message.dropped)
+        send(True, {'type': 'response.create', 'generate': False, 'model': 'test-model'})
+        self.assertFalse(self.g.llm_directory.exists())
+        for turn in (1, 2):
+            send(True, {'type': 'response.create', 'model': 'test-model', 'input': f'prompt {turn}'})
+            send(False, {'type': 'response.output_text.delta', 'delta': f'answer {turn}'})
+            send(False, {'type': 'response.completed', 'response': {'usage': {'input_tokens': turn * 10, 'output_tokens': turn}}})
+            capture = json.loads((self.g.llm_directory / f'{f.id}-{turn}.json').read_text())
+            self.assertEqual(capture['request']['input'], f'prompt {turn}')
+            self.assertEqual(capture['output'][0]['text'], f'answer {turn}')
+            self.assertEqual(capture['usage']['output_tokens'], turn)
+        events = [json.loads(line) for line in self.output.getvalue().splitlines()]
+        self.assertEqual(len([e for e in events if e['event'] == 'llm_start']), 2)
+        self.assertIsNone(next(e for e in events if e['event'] == 'request')['llm'])
+
     async def test_bad_auth_never_injects_credentials(self):
         f=self.flow();f.request.headers['authorization']='Bearer wrong';await self.g.requestheaders(f)
         self.assertEqual(f.response.status_code,401);self.g.public_address.assert_not_awaited()
@@ -59,6 +113,19 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_mcp_cannot_route(self):
         f=self.flow('/mcp/../../gmail');await self.g.requestheaders(f);self.assertEqual(f.response.status_code,403)
+
+    async def test_dropping_mcp_revokes_existing_flow_and_new_requests(self):
+        f = self.flow('/mcp/gmail')
+        await self.g.requestheaders(f)
+        self.assertFalse(self.g.blocked(f))
+        self.g.clients['172.30.80.20'] = {**self.g.clients['172.30.80.20'], 'mcps': ['playwright']}
+        self.assertTrue(self.g.blocked(f))
+        denied = self.flow('/mcp/gmail')
+        await self.g.requestheaders(denied)
+        self.assertEqual(denied.response.status_code, 403)
+        allowed = self.flow('/mcp/playwright')
+        await self.g.requestheaders(allowed)
+        self.assertIsNone(allowed.response)
 
     async def test_private_destinations_fail_closed(self):
         f=self.flow('/',8080);f.request.port=443;f.request.scheme='https';f.request.host='example.com'

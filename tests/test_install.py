@@ -173,9 +173,9 @@ class InstallTests(unittest.TestCase):
 
     def test_update_uses_normal_admin_sudo_and_propagates_failure(self):
         with patch.object(fen.os, "geteuid", return_value=1000), \
-                patch.object(fen.subprocess, "run", return_value=subprocess.CompletedProcess([], 5)) as run:
+                patch.object(fen.os, "execvp", return_value=5) as execute:
             self.assertEqual(fen.main(["update"]), 5)
-        self.assertEqual(run.call_args.args[0], ["sudo", *fen.controller_args(["update"])])
+        execute.assert_called_once_with("sudo", ["sudo", *fen.controller_args(["update"])])
         with patch.object(fen.os, "geteuid", return_value=0), patch.object(fen.os, "umask"), \
                 patch.object(fen, "load", return_value=self.settings()), \
                 patch.object(fen, "command", return_value=subprocess.CompletedProcess([], 3)) as command:

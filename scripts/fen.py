@@ -2,6 +2,8 @@
 """Fen host launcher and container controller. Keep this file outside sandboxes."""
 import argparse
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import ipaddress
 import json
@@ -9,11 +11,14 @@ import os
 from pathlib import Path
 import pwd
 import re
+import runpy
 import secrets
 import shlex
 import shutil
 import signal
+import socket
 import socketserver
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +32,53 @@ STATE = Path("/var/lib/fen")
 CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
+MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive")
+CAPABILITIES = ("docker", "github", *("mcp:" + name for name in MCP_NAMES))
+DOCKER_SOCKET = Path("/var/run/docker.sock")
+
+
+class CapabilityChange(argparse.Action):
+    def __call__(self, parser, namespace, value, option_string=None):
+        changes = list(getattr(namespace, self.dest, None) or [])
+        changes.append(("add" if option_string in ("--add", "-a") else "drop", value))
+        setattr(namespace, self.dest, changes)
+
+
+def capability_options(parser):
+    for name, short in (("add", "a"), ("drop", "d")):
+        parser.add_argument("--" + name, "-" + short, dest="changes", action=CapabilityChange,
+                            choices=CAPABILITIES, metavar="CAP", help=name.capitalize() +
+                            " docker, github, or mcp:NAME (repeatable; applied in order)")
+
+
+def capabilities(record):
+    return record.get("capabilities", ["mcp:" + name for name in record.get("mcps", [])])
+
+
+def select_capabilities(changes, current=None, allowed=None):
+    selected = set(current if current is not None else ("mcp:" + name for name in enabled_mcps()))
+    if not isinstance(changes, (list, tuple)) or len(changes) > 128:
+        raise ValueError("Expected a list of capability changes (at most 128)")
+    available = {"mcp:" + name for name in enabled_mcps()} | {"docker", "github"}
+    for change in changes:
+        if not isinstance(change, (list, tuple)) or len(change) != 2:
+            raise ValueError("Expected add/drop capability pairs")
+        action, name = change
+        if action not in ("add", "drop") or name not in CAPABILITIES:
+            raise ValueError("Unknown capability change: " + str(change))
+        if action == "add":
+            if allowed is not None and name not in allowed:
+                raise ValueError("Manager has not been granted " + name)
+            if name not in available:
+                raise ValueError(name + " is not configured on this host; configure its credentials first")
+            selected.add(name)
+        else:
+            selected.discard(name)
+    return sorted(selected)
+
+
+def capability_flags(changes):
+    return [arg for action, name in (changes or []) for arg in ("--" + action, name)]
 
 
 def new_run_id():
@@ -52,11 +104,14 @@ def start_session(args):
     backend = next((name for name in ("tmux", "screen") if shutil.which(name)), None)
     if backend is None:
         raise ValueError("Install tmux or screen for resumable runs, or use fen run --foreground")
-    run_id = new_run_id()
+    run_id = getattr(args, "run_id", None) or new_run_id()
     name = "fen-" + run_id
-    workspace = (args.workspace or Path.cwd()).resolve()
+    pin = getattr(args, "workspace_pin", None)
+    workspace = Path("/") if pin else (args.workspace or Path.cwd()).resolve()
+    workspace_args = ["--workspace-pin", pin] if pin else ["--workspace", workspace]
     invocation = ["sudo", *controller_args([args.action, "--foreground",
-                                           "--run-id", run_id, "--backend", backend, "--workspace", workspace,
+                                           "--run-id", run_id, "--backend", backend, *workspace_args,
+                                           *capability_flags(getattr(args, "changes", None)),
                                            args.tool, *args.command])]
     print(f"Fen run {run_id} ({backend}). Resume with: fen resume {run_id}",
           file=sys.stderr, flush=True)
@@ -104,24 +159,33 @@ def show_sessions(sessions):
     if not sessions:
         print("No active Fen sessions.")
         return
-    print(f"{'SESSION':48} {'BACKEND':8} STATE")
-    for session in sessions:
+    print(f"{'#':>3} {'SESSION':48} {'BACKEND':8} STATE")
+    for number, session in enumerate(sessions, 1):
         state = "attached" if session["attached"] else "detached"
-        print(f"{session['name']:48} {session['backend']:8} {state}")
+        print(f"{number:>3} {session['name']:48} {session['backend']:8} {state}")
 
 
 def resume_session(name):
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ValueError("Resume requires an interactive terminal (use ssh -t for remote commands)")
     sessions = list_sessions()
-    if name:
+    if not name:
+        show_sessions(sessions)
+        if sessions:
+            print("Resume with: fen resume NUMBER (or RUN_ID)")
+        return 0
+    if re.fullmatch(r"[0-9]+", name):
+        number = int(name)
+        if not 1 <= number <= len(sessions):
+            raise ValueError("No session numbered " + name + "; use fen resume to list sessions")
+        sessions = [sessions[number - 1]]
+    else:
         sessions = [session for session in sessions
                     if name in (session["name"], session["name"].removeprefix("fen-"), session["target"])]
     if not sessions:
-        raise ValueError("No matching active Fen session; use fen ls to list agents")
+        raise ValueError("No matching active Fen session; use fen resume to list sessions")
     if len(sessions) != 1:
-        show_sessions(sessions)
-        raise ValueError("Choose an agent with fen resume RUN_ID")
+        raise ValueError("Multiple matching sessions; use fen resume to list them and choose a number")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Resume requires an interactive terminal (use ssh -t for remote commands)")
     session = sessions[0]
     if session["backend"] == "tmux":
         invocation = tmux_args("attach-session", "-d", "-t", session["target"])
@@ -138,6 +202,8 @@ def operator_command(*args, **kw):
 
 def active_run(run_id):
     # Never interpret IDs as paths, multiplexer selectors, or container names.
+    if isinstance(run_id, str):
+        run_id = run_id.removeprefix("fen-")
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError("Use the full run ID from fen ls")
     record = load(STATE / "registry.json", {}).get(run_id)
@@ -147,12 +213,25 @@ def active_run(run_id):
 
 
 def agent_list():
+    registry = load(STATE / "registry.json", {})
+    if not registry:
+        return []
+    # Query once; daemon errors must never masquerade as missing containers.
+    try:
+        output = command("docker", "container", "ls", "--all", "--filter", "label=fen.run",
+                         "--format", "{{json .}}", capture_output=True, text=True).stdout
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError("Cannot list Fen containers: " + error.stderr.strip()) from None
+    containers = {item["Names"]: item for item in (json.loads(line) for line in output.splitlines())}
     result = []
-    for record in load(STATE / "registry.json", {}).values():
-        container = inspect(record["agent_container"])
-        state = container["State"]["Status"] if container else "starting"
+    for record in registry.values():
+        container = containers.get(record["agent_container"])
+        alive = launcher_alive(record)
+        state = container["State"] if container else (
+            record.get("phase", "starting") if alive else "stale")
         result.append({k: record.get(k) for k in
-                       ("run_id", "tool", "workspace", "started", "backend", "manager")} | {"state": state})
+                       ("run_id", "tool", "workspace", "started", "backend", "manager", "mcps")} |
+                      {"state": state, "launcher_alive": alive, "capabilities": capabilities(record)})
     return sorted(result, key=lambda record: record["run_id"])
 
 
@@ -243,19 +322,23 @@ def write_agent(run_id, text):
                 operator_command("screen", "-S", name, "-p", "0", "-X", "stuff", "\r", capture_output=True)
 
 
+def launcher_alive(record):
+    try:
+        fields = Path("/proc", str(record["launcher_pid"]), "stat").read_text().rsplit(")", 1)[1].split()
+        return (fields[0] != "Z" and record["boot_id"] ==
+                Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                and fields[19] == record.get("launcher_start"))
+    except (FileNotFoundError, KeyError):
+        return False
+
+
 def kill_agent(run_id):
     record = active_run(run_id)
+    run_id = record["run_id"]
     # Prevent a launcher still waiting for its browser from starting the agent
     # after containers were removed. The launcher owns cleanup on normal exit.
-    def launcher_alive():
-        try:
-            start = Path("/proc", str(record["launcher_pid"]), "stat").read_text().rsplit(")", 1)[1].split()[19]
-            return (record["boot_id"] == Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                    and start == record.get("launcher_start"))
-        except FileNotFoundError:
-            return False
 
-    if launcher_alive():
+    if launcher_alive(record):
         try:
             os.kill(record["launcher_pid"], signal.SIGTERM)
         except ProcessLookupError:
@@ -268,10 +351,10 @@ def kill_agent(run_id):
         while time.monotonic() < end:
             if run_id not in load(STATE / "registry.json", {}):
                 return
-            if not launcher_alive():
+            if not launcher_alive(record):
                 break
             time.sleep(0.1)
-        if launcher_alive():
+        if launcher_alive(record):
             raise RuntimeError("Launcher is still stopping; retry fen kill after it exits")
     # Also handle launchers which crashed before cleaning up.
     unregister(record)
@@ -291,10 +374,20 @@ def management_request(manager, request):
     if action == "kill":
         kill_agent(request.get("run_id"))
         return {"stopped": True}
+    if action == "patch":
+        return patch_agent(request.get("run_id"), request.get("changes", []), manager["run_id"])
     if action == "run":
         tool, argv = request.get("tool"), request.get("command", [])
         if tool not in ("codex", "claude") or not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
             raise ValueError("Expected codex or claude and an argument list")
+        changes = request.get("changes", [])
+        # A manager can delegate only capabilities it currently holds. Host
+        # capabilities are opt-in for each worker, even when its manager has them.
+        grants = capabilities(manager) if "mcps" in manager else ["mcp:" + m for m in enabled_mcps()]
+        defaults = ["mcp:" + m for m in enabled_mcps()]
+        selected = select_capabilities(changes, set(defaults) & set(grants), grants)
+        worker_changes = [("drop", name) for name in defaults if name not in selected]
+        worker_changes += [("add", name) for name in selected if name not in defaults]
         # Container paths refer only to the manager's workspace. Never accept
         # arbitrary host paths or mounts from a management client.
         workspace_path = request.get("workspace", "/workspace")
@@ -305,26 +398,31 @@ def management_request(manager, request):
             path = Path("/workspace") / path
         if not path.is_relative_to("/workspace") or ".." in path.parts:
             raise ValueError("Worker workspaces must be inside /workspace")
-        root = Path(manager["workspace"]).resolve()
-        workspace = (root / path.relative_to("/workspace")).resolve(strict=True)
-        if not workspace.is_relative_to(root):
-            raise ValueError("Worker workspace escapes the manager's workspace")
-        validate_workspace(workspace, CFG["home"], 1000)
-        result = operator_command(*controller_args(["run", "--detach", "--workspace", workspace, tool, *argv]),
-                                  capture_output=True, text=True)
-        run_id = result.stdout.strip()
-        if not RUN_ID.fullmatch(run_id):
-            raise RuntimeError("Worker startup did not return a run ID")
+        if not manager.get("workspace_pinned"):
+            raise ValueError("Restart this manager to enable confined worker startup")
+        relative = path.relative_to("/workspace")
+        run_id = new_run_id()
+        # The root is the manager's actual mounted directory, not its original
+        # pathname. Pin the child inode before crossing the detached launcher.
+        with open_directory(workspace_mount(manager["run_id"]), relative) as fd:
+            pin_workspace(fd, run_id, Path(manager["workspace"]) / relative)
+        try:
+            result = operator_command(*controller_args(["run", "--detach", "--run-id", run_id,
+                                      "--workspace-pin", run_id, *capability_flags(worker_changes),
+                                      tool, *argv]), capture_output=True, text=True)
+            if result.stdout.strip() != run_id:
+                raise RuntimeError("Worker startup did not return its run ID")
+        except BaseException:
+            with locked():
+                if (workspace_mount(run_id).parent / "pending.json").exists():
+                    release_workspace(run_id)
+            raise
         return {"run_id": run_id}
-    raise ValueError("Manager commands are limited to ls, run, read, write, and kill")
+    raise ValueError("Manager commands are limited to ls, run, patch, read, write, and kill")
 
 
 @contextmanager
-def management_server(record):
-    if not record.get("manager"):
-        yield
-        return
-
+def request_server(path, dispatch, uid=0):
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.connection.settimeout(30)
@@ -332,7 +430,7 @@ def management_server(record):
                 data = self.rfile.readline(MAX_INPUT * 2 + 1)
                 if len(data) > MAX_INPUT * 2 or not data.endswith(b"\n"):
                     raise ValueError("Request too large or incomplete")
-                result = management_request(record, json.loads(data))
+                result = dispatch(json.loads(data))
                 response = {"ok": True, "result": result}
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
                 response = {"ok": False, "error": str(error)}
@@ -342,9 +440,8 @@ def management_server(record):
                 pass
 
     # Serial requests bound resource usage and avoid concurrent input writes.
-    path = STATE / "runs" / record["run_id"] / "management" / "fen.sock"
     with socketserver.UnixStreamServer(str(path), Handler) as server:
-        os.chown(path, 1000, 1000)
+        os.chown(path, uid, uid)
         path.chmod(0o600)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -354,6 +451,160 @@ def management_server(record):
             server.shutdown()
             thread.join(timeout=35)
             path.unlink(missing_ok=True)
+
+
+@contextmanager
+def management_server(record):
+    if not record.get("manager"):
+        yield
+        return
+    path = STATE / "runs" / record["run_id"] / "management" / "fen.sock"
+    with request_server(path, lambda request: management_request(record, request), uid=1000):
+        yield
+
+
+def github_token():
+    try:
+        token = operator_command("gh", "auth", "token", "--hostname", "github.com",
+                                 capture_output=True, text=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("GitHub credentials unavailable; run gh auth login --hostname github.com as " + CFG["user"]) from None
+    if not token or any(char.isspace() for char in token):
+        raise ValueError("GitHub CLI did not return a valid token")
+    return token
+
+
+def prepare_capabilities(selected):
+    if "docker" in selected:
+        if not DOCKER_SOCKET.exists() or not stat.S_ISSOCK(DOCKER_SOCKET.stat().st_mode):
+            raise ValueError("Docker socket is unavailable: " + str(DOCKER_SOCKET))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(str(DOCKER_SOCKET))
+    return github_token() if "github" in selected else None
+
+
+def write_client_config(record):
+    directory = STATE / "runs" / record["run_id"] / "config"
+    token = (STATE / "secrets/agents" / record["run_id"]).read_text().strip()
+    atomic(directory / "client.json", {"token": token, "mcps": record["mcps"],
+           "capabilities": capabilities(record), "manager": record.get("manager", False)}, 0o644)
+    servers = {m: {"type": "http", "url": "http://gateway:8081/mcp/" + m,
+                   "headers": {"X-Agent-Key": token}} for m in record["mcps"]}
+    # Stable discovery/call tools work even in clients that cache native MCP
+    # tool catalogs. Keep the individual entries for ordinary startup discovery.
+    servers["fen"] = {"command": "python3", "args": ["/usr/local/lib/fen/mcp.py"]}
+    atomic(directory / "mcp.json", {"mcpServers": servers}, 0o644)
+    toml = ['[mcp_servers.fen]', 'enabled = true', 'command = "python3"', 'args = ["/usr/local/lib/fen/mcp.py"]']
+    for name in MCP_NAMES:
+        toml += ["", "[mcp_servers." + name + "]", 'enabled = ' + str(name in record["mcps"]).lower(),
+                 'url = "http://gateway:8081/mcp/' + name + '"',
+                 'env_http_headers = {"X-Agent-Key" = "FEN_MCP_TOKEN"}']
+    atomic(directory / "mcp.toml", "\n".join(toml) + "\n", 0o644)
+
+
+@contextmanager
+def capability_server(record, token=None):
+    directory = STATE / "runs" / record["run_id"]
+    Relay = runpy.run_path(str(ROOT / "scripts/socket_relay.py"))["Relay"]
+    relay = None
+
+    def apply(selected, credential):
+        nonlocal relay
+        old = capabilities(record)
+        created = None
+        try:
+            if "docker" in selected and relay is None:
+                created = Relay(directory / "config/docker.sock", DOCKER_SOCKET)
+            with locked():
+                registry = load(STATE / "registry.json", {})
+                current = registry.get(record["run_id"])
+                if current is None:
+                    raise ValueError("Run is no longer active")
+                updated = {**current, "capabilities": selected,
+                           "mcps": [name for name in MCP_NAMES if "mcp:" + name in selected]}
+                paths = [STATE / "registry.json", STATE / "config/gateway.json", directory / "run.json",
+                         *(directory / "config" / name for name in
+                           ("client.json", "mcp.json", "mcp.toml", "github-token"))]
+                previous = {path: (path.read_text(), path.stat().st_mode & 0o777, path.stat().st_uid)
+                            if path.exists() else None for path in paths}
+                try:
+                    if credential is not None:
+                        atomic(directory / "config/github-token", credential + "\n", uid=1000)
+                    else:
+                        (directory / "config/github-token").unlink(missing_ok=True)
+                    registry[record["run_id"]] = updated
+                    atomic(STATE / "registry.json", registry)
+                    render_registry()
+                    write_client_config(updated)
+                    atomic(directory / "run.json", updated)
+                except BaseException:
+                    for path, content in previous.items():
+                        if content is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            atomic(path, *content)
+                    raise
+                record.update(updated)
+            if created:
+                relay = created
+            if "docker" not in selected and relay:
+                relay.close()
+                relay = None
+        except BaseException:
+            if created:
+                created.close()
+            raise
+        return {"run_id": record["run_id"], "capabilities": selected, "changed": selected != old}
+
+    def dispatch(request):
+        if not isinstance(request, dict) or request.get("action") != "patch":
+            raise ValueError("Expected a capability patch")
+        allowed = None
+        if request.get("manager_id"):
+            manager = active_run(request["manager_id"])
+            if not manager.get("manager"):
+                raise ValueError("Management access is required")
+            allowed = capabilities(manager)
+        changes = request.get("changes", [])
+        selected = select_capabilities(changes, capabilities(record), allowed)
+        additions = {name for action, name in changes if action == "add"}
+        checking = [name for name in selected if name not in capabilities(record) or name in additions]
+        credential = prepare_capabilities(checking)
+        if "github" in selected and "github" not in checking:
+            credential = (directory / "config/github-token").read_text().strip()
+        return apply(selected, credential)
+
+    try:
+        apply(capabilities(record), token)
+        with request_server(directory / "control.sock", dispatch):
+            yield
+    finally:
+        if relay:
+            relay.close()
+        (directory / "config/github-token").unlink(missing_ok=True)
+
+
+def patch_agent(run_id, changes, manager_id=None):
+    if not changes:
+        raise ValueError("Specify --add/-a or --drop/-d")
+    record = active_run(run_id)
+    if not record.get("live_capabilities"):
+        raise ValueError("This run predates live capabilities; start a new run after fen update")
+    path = STATE / "runs" / record["run_id"] / "control.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(30)
+        try:
+            connection.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise ValueError("Run controller is not ready or has stopped; check fen ls") from None
+        with connection.makefile("rwb") as stream:
+            stream.write(json.dumps({"action": "patch", "changes": changes, "manager_id": manager_id}).encode() + b"\n")
+            stream.flush()
+            response = json.loads(stream.readline(MAX_INPUT))
+    if not response["ok"]:
+        raise ValueError(response["error"])
+    return response["result"]
 
 
 def command(*args, **kw):
@@ -625,7 +876,7 @@ exec /usr/bin/python3 -I {shlex.quote(str(ROOT / "scripts/fen.py"))} "$@"
 """, 0o755)
     # Only the designated trusted SSH user can launch containers. Never add
     # agents to the Docker group or mount this launcher into their containers.
-    allowed = ("run *", "manage *", "ls", "ls --json", "read *", "write *", "kill *", "status")
+    allowed = ("run *", "manage *", "ls", "ls --json", "read *", "write *", "kill *", "patch *", "status", "dashboard --stream")
     sudoers = f"{CFG['user']} ALL=(root) NOPASSWD: " + ", ".join(
         f"/usr/bin/python3 -I {ROOT}/scripts/fen.py {action}" for action in allowed) + "\n"
     check = STATE / "sudoers.check"
@@ -661,6 +912,132 @@ def validate_workspace(path, home, uid):
     return path
 
 
+@contextmanager
+def open_directory(root, relative=Path(".")):
+    """Resolve beneath a pinned root in one kernel operation, then retain it."""
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Worker workspace escapes the manager's workspace")
+    # Debian's supported Linux ABIs use syscall 437 for openat2. Fail closed
+    # on other architectures instead of falling back to pathname validation.
+    if os.uname().machine not in ("x86_64", "aarch64", "armv7l", "ppc64le", "s390x", "riscv64", "i686"):
+        raise ValueError("Workspace pinning is unsupported on this architecture")
+
+    class OpenHow(ctypes.Structure):
+        _fields_ = [("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64)]
+
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    how = OpenHow(flags, 0, 0x08 | 0x04)  # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+    root_fd = os.open(root, flags)
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+        fd = libc.syscall(ctypes.c_long(437), ctypes.c_int(root_fd), ctypes.c_char_p(os.fsencode(relative)),
+                          ctypes.byref(how), ctypes.c_size_t(ctypes.sizeof(how)))
+        if fd < 0:
+            error = ctypes.get_errno()
+            if error in (errno.ELOOP, errno.EXDEV, errno.EAGAIN, errno.ENOTDIR):
+                raise ValueError("Workspace must stay beneath its root without symlinks or concurrent path changes")
+            raise OSError(error, os.strerror(error), str(relative))
+    finally:
+        os.close(root_fd)
+    try:
+        if os.fstat(fd).st_uid != 1000:
+            raise ValueError("The workspace must be owned by the SSH user")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def workspace_mount(run_id):
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid workspace pin ID")
+    return STATE / "workspaces" / run_id / "root"
+
+
+def bind_directory(fd, target):
+    # Call mount(2) directly: a mount utility may canonicalize /proc/.../fd
+    # back into the mutable source pathname. The kernel follows the open FD.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(os.fsencode(f"/proc/self/fd/{fd}"), os.fsencode(target), None,
+                  ctypes.c_ulong(4096), None) != 0:  # MS_BIND, nonrecursive
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
+
+
+def pin_workspace(fd, run_id, workspace):
+    with locked():
+        mount = workspace_mount(run_id)
+        private_dir("workspaces")
+        mount.parent.mkdir(mode=0o700)
+        try:
+            mount.mkdir(mode=0o700)
+            bind_directory(fd, mount)
+            info = os.fstat(fd)
+            atomic(mount.parent / "pending.json", {"workspace": str(workspace), "created": time.time(),
+                                                   "device": info.st_dev, "inode": info.st_ino})
+        except BaseException:
+            release_workspace(run_id)
+            raise
+
+
+def release_workspace(run_id):
+    mount = workspace_mount(run_id)
+    if not mount.parent.exists():
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.umount2(os.fsencode(mount), 0) != 0:
+        error = ctypes.get_errno()
+        if error not in (errno.EINVAL, errno.ENOENT):
+            raise OSError(error, os.strerror(error), str(mount))
+    # Never recursively delete a mount, including when cleanup fails.
+    try:
+        mount.rmdir()
+    except FileNotFoundError:
+        pass
+    for name in ("pending.json", "active.json"):
+        (mount.parent / name).unlink(missing_ok=True)
+    mount.parent.rmdir()
+
+
+def claim_workspace(run_id):
+    with locked():
+        directory = workspace_mount(run_id).parent
+        pending = directory / "pending.json"
+        data = load(pending)
+        if data is None:
+            raise ValueError("Workspace pin is unavailable or already claimed")
+        info = (directory / "root").stat()
+        if (info.st_dev, info.st_ino) != (data["device"], data["inode"]):
+            raise ValueError("Workspace pin was lost; start a new worker")
+        data.update(launcher_pid=os.getpid(),
+                    launcher_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
+                    boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        atomic(directory / "active.json", data)
+        pending.unlink()
+        return Path(data["workspace"])
+
+
+def gc_workspaces():
+    with locked():
+        registry = load(STATE / "registry.json", {})
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        for directory in (STATE / "workspaces").glob("*"):
+            if directory.name in registry or not RUN_ID.fullmatch(directory.name):
+                continue
+            pending = load(directory / "pending.json")
+            if pending and time.time() - pending["created"] < 300:
+                continue
+            active = load(directory / "active.json")
+            if active and active["boot_id"] == boot:
+                try:
+                    start = Path("/proc", str(active["launcher_pid"]), "stat").read_text().rsplit(")", 1)[1].split()[19]
+                    if start == active["launcher_start"]:
+                        continue
+                except FileNotFoundError:
+                    pass
+            release_workspace(directory.name)
+
+
 def prepare_login_dirs():
     # All creation happens as the user, never follow user-controlled paths as root.
     command("runuser", "-u", CFG["user"], "--", "python3", "-c", """
@@ -684,7 +1061,7 @@ def next_slot(registry):
     return next((i for i in range(64) if i not in used), None)
 
 
-def register(tool, workspace, run_id=None, backend=None, manager=False):
+def register(tool, workspace, run_id=None, backend=None, manager=False, workspace_pinned=False, selected=None):
     name = run_id or new_run_id()
     if not RUN_ID.fullmatch(name):
         raise ValueError("Invalid run ID")
@@ -695,11 +1072,14 @@ def register(tool, workspace, run_id=None, backend=None, manager=False):
             raise ValueError("64 runs are registered; stop some runs or use fen gc for crashed launchers")
         if (STATE / "runs" / name).exists():
             raise ValueError("Run ID already exists")
+        selected = select_capabilities([]) if selected is None else selected
         record = dict(run_id=name, tool=tool, slot=slot, agent_ip=CFG["prefix"] + "." + str(20 + slot),
-                      browser_ip=CFG["prefix"] + "." + str(128 + slot), mcps=enabled_mcps(),
+                      browser_ip=CFG["prefix"] + "." + str(128 + slot),
+                      mcps=[m for m in MCP_NAMES if "mcp:" + m in selected],
+                      capabilities=selected, live_capabilities=True, phase="starting",
                       started=time.time(), workspace=str(workspace), launcher_pid=os.getpid(),
                       launcher_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
-                      backend=backend, manager=manager,
+                      backend=backend, manager=manager, workspace_pinned=workspace_pinned,
                       boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                       agent_container="fen-" + name, browser_container="fen-browser-" + name)
         directory = private_dir("runs/" + name)
@@ -711,11 +1091,7 @@ def register(tool, workspace, run_id=None, backend=None, manager=False):
         (directory / "management").chmod(0o755)
         token = secrets.token_hex(32)
         atomic(STATE / "secrets/agents" / name, token + "\n", uid=1000)
-        atomic(directory / "config/client.json", {"token": token, "mcps": record["mcps"],
-                                                 "manager": manager}, 0o644)
-        atomic(directory / "config/mcp.json", {"mcpServers": {
-            m: {"type": "http", "url": "http://gateway:8081/mcp/" + m, "headers": {"X-Agent-Key": token}}
-            for m in record["mcps"]}}, 0o644)
+        write_client_config(record)
         atomic(directory / "run.json", record)
         registry[name] = record
         atomic(STATE / "registry.json", registry)
@@ -728,6 +1104,17 @@ def inspect(name):
     return json.loads(result.stdout)[0] if result.returncode == 0 else None
 
 
+def set_run_phase(record, phase):
+    with locked():
+        registry = load(STATE / "registry.json", {})
+        current = registry.get(record["run_id"])
+        if current is not None:
+            current["phase"] = phase
+            atomic(STATE / "registry.json", registry)
+            atomic(STATE / "runs" / record["run_id"] / "run.json", current)
+            record.update(current)
+
+
 def unregister(record):
     # Stop both network identities before their addresses can be reused.
     for key in ("agent_container", "browser_container"):
@@ -735,6 +1122,8 @@ def unregister(record):
         if inspect(record[key]) is not None:
             raise RuntimeError("Container could not be removed; keeping its run registration")
     with locked():
+        if record.get("workspace_pinned"):
+            release_workspace(record["run_id"])
         registry = load(STATE / "registry.json", {})
         registry.pop(record["run_id"], None)
         atomic(STATE / "registry.json", registry)
@@ -761,19 +1150,31 @@ def run_agent(args):
     uid = int(os.environ.get("SUDO_UID", "0"))
     if uid not in (0, 1000):
         raise ValueError("Run from the configured SSH account")
-    workspace = validate_workspace(args.workspace or Path.cwd(), CFG["home"], 1000)
-    # Refuse to run if the enforcing firewall was removed.
-    for family in ("inet", "bridge"):
-        command("nft", "list", "table", family, "fen", stdout=subprocess.DEVNULL)
-    gateway_id = compose("ps", "-q", "gateway", capture_output=True, text=True).stdout.strip()
-    if not gateway_id or inspect(gateway_id)["State"].get("Health", {}).get("Status") != "healthy":
-        raise ValueError("Gateway is not healthy; run sudo fen up first")
-    prepare_login_dirs()
-    record = register(args.tool, workspace, args.run_id, args.backend, args.action == "manage")
-    env = runtime_env(record, workspace)
-    print(f"Fen run {record['run_id']} · {args.tool} · {workspace}", file=sys.stderr, flush=True)
-    print(f"Browser files: /artifacts (host: {STATE}/runs/{record['run_id']}/artifacts)", file=sys.stderr, flush=True)
+    selected = select_capabilities(getattr(args, "changes", None) or [])
+    credential = prepare_capabilities(selected)
+    run_id = args.run_id or new_run_id()
+    if args.workspace_pin:
+        if args.workspace_pin != run_id or args.workspace is not None or args.action != "run":
+            raise ValueError("Invalid pinned worker invocation")
+    else:
+        workspace = validate_workspace(args.workspace or Path.cwd(), CFG["home"], 1000)
+        with open_directory(Path("/"), workspace.relative_to("/")) as fd:
+            pin_workspace(fd, run_id, workspace)
+    workspace = claim_workspace(run_id)
+    record = None
     try:
+        # Refuse to run if the enforcing firewall was removed.
+        for family in ("inet", "bridge"):
+            command("nft", "list", "table", family, "fen", stdout=subprocess.DEVNULL)
+        gateway_id = compose("ps", "-q", "gateway", capture_output=True, text=True).stdout.strip()
+        if not gateway_id or inspect(gateway_id)["State"].get("Health", {}).get("Status") != "healthy":
+            raise ValueError("Gateway is not healthy; run sudo fen up first")
+        prepare_login_dirs()
+        record = register(args.tool, workspace, run_id, args.backend, args.action == "manage",
+                          workspace_pinned=True, selected=selected)
+        env = runtime_env(record, workspace_mount(run_id))
+        print(f"Fen run {record['run_id']} · {args.tool} · {workspace}", file=sys.stderr, flush=True)
+        print(f"Browser files: /artifacts (host: {STATE}/runs/{record['run_id']}/artifacts)", file=sys.stderr, flush=True)
         compose("run", "--rm", "-d", "--no-deps", "--name", record["browser_container"],
                 "--label", "fen.run=" + record["run_id"], "browser", env=env, stdout=subprocess.DEVNULL)
         wait_healthy(record["browser_container"])
@@ -781,13 +1182,20 @@ def run_agent(args):
         if invocation and invocation[0] == "--":
             invocation = invocation[1:]
         tty = [] if sys.stdin.isatty() and sys.stdout.isatty() else ["-T"]
-        with management_server(record):
-            result = subprocess.run(compose_args("run", "--rm", "--no-deps", *tty,
-                                   "--name", record["agent_container"], "--label", "fen.run=" + record["run_id"],
-                                   args.tool, *invocation), env=env)
+        with capability_server(record, credential), management_server(record):
+            set_run_phase(record, "launching")
+            try:
+                result = subprocess.run(compose_args("run", "--rm", "--no-deps", *tty,
+                                       "--name", record["agent_container"], "--label", "fen.run=" + record["run_id"],
+                                       args.tool, *invocation), env=env)
+            finally:
+                set_run_phase(record, "stopping")
         return result.returncode
     finally:
-        unregister(record)
+        if record is not None:
+            unregister(record)
+        else:
+            release_workspace(run_id)
 
 
 def up():
@@ -815,27 +1223,34 @@ def main(argv=None):
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
     sub.add_parser("update", help="Reinstall and rebuild from the original install source")
+    p = sub.add_parser("dashboard", help="Open the live agent and request dashboard")
+    p.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
     for name in ("run", "manage"):
         p = sub.add_parser(name, help="Start an agent" if name == "run" else "Start an agent with Fen management access")
         p.add_argument("--workspace", type=Path)
         mode = p.add_mutually_exclusive_group()
         mode.add_argument("--foreground", action="store_true",
                           help="Run without tmux/screen (automatic without a terminal)")
-        mode.add_argument("--detach", "-d", action="store_true", help="Start a persistent session in the background")
+        mode.add_argument("--detach", action="store_true", help="Start a persistent session in the background")
+        capability_options(p)
         p.add_argument("--run-id", help=argparse.SUPPRESS)
+        p.add_argument("--workspace-pin", help=argparse.SUPPRESS)
         p.add_argument("--backend", choices=("tmux", "screen"), help=argparse.SUPPRESS)
         p.add_argument("tool", choices=["claude", "codex"])
         p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("ls", help="List active agents")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("patch", help="Add or drop capabilities on a running agent")
+    capability_options(p)
+    p.add_argument("run_id", help="Run ID or fen-RUN_ID from fen ls")
     p = sub.add_parser("read", help="Read an agent's terminal snapshot")
     p.add_argument("run_id")
     p.add_argument("--lines", type=int, default=200)
     p = sub.add_parser("write", help="Send and submit text to an agent")
     p.add_argument("run_id")
     p.add_argument("text", nargs="?", help="Literal text; omit to read stdin")
-    p = sub.add_parser("resume", help="Reattach to an active terminal session")
-    p.add_argument("session", nargs="?", help="Run ID from fen ls; optional if only one session exists")
+    p = sub.add_parser("resume", help="List sessions or reattach to one")
+    p.add_argument("session", nargs="?", help="Session number or run ID; omit to list sessions")
     for name in ("block", "unblock", "stop", "kill"):
         p = sub.add_parser(name)
         p.add_argument("run_id")
@@ -847,7 +1262,10 @@ def main(argv=None):
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
     args = ap.parse_args(argv)
-    session_action = args.action == "resume" or (
+    dashboard_ui = args.action == "dashboard" and not args.stream
+    if dashboard_ui and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Dashboard requires an interactive terminal (use ssh -t for remote commands)")
+    session_action = dashboard_ui or args.action == "resume" or (
         args.action in ("run", "manage") and not args.foreground
         and (args.detach or (sys.stdin.isatty() and sys.stdout.isatty())))
     if session_action:
@@ -860,14 +1278,16 @@ def main(argv=None):
             user = pwd.getpwnam(cfg["user"])
             if user.pw_uid != 1000:
                 raise ValueError("The configured SSH/operator account must have UID 1000")
-            return subprocess.run(["runuser", "-u", cfg["user"], "--",
-                                   *controller_args(argv)]).returncode
+            return os.execvp("runuser", ["runuser", "-u", cfg["user"], "--", *controller_args(argv)])
+        if dashboard_ui:
+            dashboard = runpy.run_path(str(ROOT / "scripts/dashboard.py"))
+            return dashboard["run"](["sudo", "-n", *controller_args(["dashboard", "--stream"])])
         if args.action in ("run", "manage"):
             return start_session(args)
         if args.action == "resume":
             return resume_session(args.session)
     if os.geteuid() != 0:
-        return subprocess.run(["sudo", *controller_args(argv)]).returncode
+        return os.execvp("sudo", ["sudo", *controller_args(argv)])
     os.umask(0o077)
     if args.action == "init":
         init(args)
@@ -876,7 +1296,10 @@ def main(argv=None):
     if not CFG:
         raise ValueError("Initialize this host with ./install.sh first")
     STATE = Path(CFG["state"])
-    if args.action == "update":
+    if args.action == "dashboard":
+        dashboard = runpy.run_path(str(ROOT / "scripts/dashboard.py"))
+        dashboard["stream"](STATE, sys.stdout, sys.stdin)
+    elif args.action == "update":
         return command("/usr/bin/python3", "-I", ROOT / "scripts/install.py", "--update").returncode
     elif args.action == "build":
         compose("--profile", "*", "build")
@@ -890,6 +1313,9 @@ def main(argv=None):
             print(json.dumps(records))
         else:
             show_agents(records)
+    elif args.action == "patch":
+        result = patch_agent(args.run_id, args.changes)
+        print("Patched " + result["run_id"] + ": " + (", ".join(result["capabilities"]) or "no capabilities"))
     elif args.action == "read":
         print(read_agent(args.run_id, args.lines), end="")
     elif args.action == "write":
@@ -914,10 +1340,10 @@ def main(argv=None):
         print("Policy updated. New requests are checked immediately; active flows are checked every 250 ms.")
     elif args.action == "gc":
         registry = load(STATE / "registry.json", {})
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
         for record in registry.values():
-            if record["boot_id"] != boot or not Path("/proc", str(record["launcher_pid"])).exists():
+            if not launcher_alive(record):
                 unregister(record)
+        gc_workspaces()
     elif args.action in ("events", "urls"):
         for path in sorted((STATE / "events").glob("????-??-??.jsonl")):
             with path.open() as stream:

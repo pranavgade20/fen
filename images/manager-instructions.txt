@@ -5,6 +5,8 @@ fen ls --json
 fen run codex
 fen run claude
 fen run --workspace /workspace/subproject codex
+fen run -a github -d mcp:gmail codex
+fen patch -a mcp:gmail -d github RUN_ID
 fen read RUN_ID --lines 200
 fen write RUN_ID "Your next task"
 printf '%s' 'Your next task' | fen write RUN_ID
@@ -22,9 +24,15 @@ terminal delivery, not agent readiness, acceptance, or task completion. Do not
 blindly retry a prompt if its delivery is uncertain: inspect the terminal first.
 Coordinate concurrent work and account for shared files.
 
-Worker workspace paths must be within this manager's /workspace. The listing
+Worker workspace paths must be real directories within this manager's /workspace;
+symlink components are rejected. The listing
 shows host workspace paths for existing agents; do not pass those host paths
 back to fen run. Ordinary workers cannot use management commands. Host
-administration, credentials, firewall settings, and Docker access are not
-available through this interface. Exiting this manager leaves its workers
+administration and firewall settings are not available through this interface.
+You can add only capabilities currently granted to you. Worker defaults include
+your enabled MCPs; Docker and GitHub must be added explicitly to each worker.
+Use --detach for background startup; -d means --drop. Live MCP additions can
+be discovered and called through the always-available fen MCP's list_tools and
+call_tool tools, even when the agent caches its initial native tool catalog.
+Exiting this manager leaves its workers
 running; fen kill stops an agent and its browser and preserves artifacts.

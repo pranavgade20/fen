@@ -18,7 +18,7 @@ INSTALL_ROOT = Path("/opt/fen")
 EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
             "node_modules", "dist", ".DS_Store"}
 PACKAGES = ["docker.io", "docker-compose", "nftables", "openssl", "ca-certificates",
-            "python3", "sudo", "git", "tmux", "screen"]
+            "python3", "sudo", "git", "gh", "tmux", "screen"]
 
 
 def command(*args, **kwargs):

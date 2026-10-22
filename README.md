@@ -16,7 +16,8 @@ its browser running. After reconnecting to the same server as the same account:
 
 ```sh
 fen ls                       # List active agents and their run IDs
-fen resume                   # Resume when there is exactly one session
+fen resume                   # List sessions with their numbers
+fen resume 1                 # Reattach to session 1
 fen resume RUN_ID            # Reattach to a particular agent
 ```
 
@@ -25,6 +26,8 @@ Resuming detaches any previous terminal still attached to that session.
 Exiting the agent normally ends the run and cleans up its containers. Sessions
 survive connection loss, but not a server reboot. All commands use the same run
 IDs shown by `fen ls`.
+Session numbers follow the current list and can change as sessions end; run IDs
+remain stable.
 
 Piped/scripted runs stay in the foreground and preserve their exit status.
 Use `fen run --foreground codex` to opt out explicitly, including when managing
@@ -54,6 +57,11 @@ before writing. Detached startup is asynchronous, so a new run may take a
 moment to appear in `ls` and become ready. Foreground runs without a multiplexer
 appear in `ls` and can be killed, but cannot be read, written to, or reattached.
 
+`ls` reports Docker's actual container state. A registry entry whose launcher
+has died and whose container is gone is marked `stale`; clean it up with
+`fen kill RUN_ID` or `sudo fen gc`. Docker query failures are reported as errors.
+`ls --json` also includes the current capabilities and whether the launcher is alive.
+
 `manage` starts the same isolated agent with instructions and a `fen` client
 that can list, start, read, write to, and kill **all Fen agents for the operator
 account**, including existing runs. Workers started by a manager always run
@@ -61,10 +69,69 @@ detached. Their workspace must be within the manager's `/workspace`; use
 container paths with `fen run --workspace`. Exiting the manager leaves workers
 running.
 
+Manager worker paths must use real directories; symlink components are rejected.
+Fen pins each workspace directory before startup, so renaming or replacing its
+path cannot redirect a detached worker to another host directory. Pins are
+released after the containers stop; `sudo fen gc` also reclaims abandoned pins.
+
 Only management containers receive a Unix socket to a host controller that
 exposes these operations. Ordinary workers have no management socket. Managers
-receive no Docker socket, host shell, credential administration, or firewall
-controls through this interface.
+receive no Docker or GitHub access by default. They can grant workers only
+capabilities they hold themselves; workers inherit the manager's MCP defaults,
+and Docker/GitHub access requires an explicit addition for each worker.
+
+## Capabilities
+
+Start from Fen's configured MCP defaults, then add or drop capabilities for one
+run. Put Fen options before `codex` or `claude`; options after the agent name
+belong to that agent.
+
+```sh
+fen run -a docker -a github -d mcp:gmail codex
+fen run --add mcp:gmail --drop mcp:playwright claude
+fen manage -a github codex
+
+fen patch --add docker --drop mcp:gmail RUN_ID
+fen patch -a github -a mcp:gmail fen-RUN_ID
+fen patch -d docker -d github RUN_ID
+```
+
+Flags are repeatable and applied in order. `-a` means `--add`, and `-d` means
+`--drop`; use `--detach` to start a background session. `patch` changes the
+current set, while `run` and `manage` start from the default set.
+
+* `mcp:NAME`: enable or disable a configured MCP. Names are `playwright`,
+  `openaiDeveloperDocs`, `gmail`, `missive`, `airtable`, and `fireflies`.
+  Credential-backed MCPs must be configured on the host first. The default
+  includes Playwright, OpenAI developer docs, and every MCP with configured
+  credentials. Adding an MCP does not provision credentials or start services;
+  use `sudo fen up` after configuring a new service.
+* `github`: use the operator's GitHub.com credentials with `gh` and HTTPS Git.
+  First run `gh auth login --hostname github.com` on the host as the operator.
+  Fen copies the current token into a private per-run file, read by `gh` on each
+  invocation. Git's credential helper uses that wrapper too, and GitHub SSH
+  remote URLs are rewritten to HTTPS. Repeat `fen patch -a github RUN_ID` to
+  refresh an expired or rotated token. Host GitHub configuration is not mounted.
+* `docker`: forward the host Docker socket at `/var/run/docker.sock`. Docker,
+  Compose, and Buildx clients are installed in the image. This grants control
+  of the host Docker daemon, including access to host files and networks.
+  Bind-mount source paths in Docker commands refer to the host filesystem.
+
+Live patches preserve the running container, terminal, and conversation.
+Docker uses a per-run Unix socket relay; dropping it closes existing relay
+connections and prevents new connections. Dropping GitHub removes the supplied
+credential for subsequent commands. Neither drop reverses completed host
+actions or revokes credentials an agent has already copied.
+
+Fen generates `/run/fen/mcp.toml` for Codex and `/run/fen/mcp.json` for Claude
+without rewriting shared login configuration. Drops revoke gateway access,
+including existing MCP streams. Clients can cache their initial tool catalog,
+so a small `fen` MCP is always available: its `list_tools` and `call_tool` tools
+discover and use providers added during a conversation. Existing native MCP
+tools keep their usual names; newly granted providers need no CLI restart.
+
+Run `fen update` to install these changes, then start new sessions. Sessions
+created before this feature cannot be patched live.
 
 Agents have a writable container filesystem and passwordless `sudo`. They can
 install packages, edit system files and start processes inside the container.
@@ -85,6 +152,56 @@ container.
 | `~/.claude-docker` | `/home/claude/.claude` |
 | Current project directory | `/workspace` |
 | Per-run browser output | `/artifacts`, read-only in the agent |
+
+## Dashboard
+
+```sh
+fen dashboard
+```
+
+The live terminal dashboard has three tabs:
+
+* **Summary:** registered agents, manager/worker roles, ages, workspaces, and
+  recent request counts.
+* **LLM Calls:** model-generation requests, with their agent, model, HTTP status,
+  completion state, and server-reported input/output token counts. Health,
+  authentication, model-listing, and token-counting requests are excluded.
+* **Network:** all recorded HTTP(S) requests, including inference, MCP, browser,
+  and shared-service traffic, plus denied connections.
+
+Use **Tab** or **1/2/3** to switch tabs, **Up/Down** or **j/k** to select rows,
+and **Page Up/Down** to scroll. **Enter** opens request details; for model calls,
+**r** shows the request payload and **o** shows generated output, tool calls, and
+the server's full token-usage counters. On the Summary
+tab it filters calls to the selected agent. **a** returns to all agents,
+**Esc** closes details, and **q** quits. Quitting leaves agents running.
+
+Data refreshes every second. The dashboard retains up to 1,000 recent flows,
+initially reading the last 2 MiB of each of the two newest daily audit files.
+Counts describe that retained window, not lifetime totals. Streaming requests
+remain marked as streaming until completion. Shared-service requests are
+identified as services when their originating agent is unknown.
+
+Model capture supports OpenAI Responses, Chat Completions, Claude Messages,
+and individual Codex Responses WebSocket turns, excluding connection warmups.
+Request JSON and generated output are saved in private per-call files and
+loaded only when inspecting a call. HTTP streaming continues normally. JSON
+and SSE payloads support identity, gzip, deflate, and zstd encodings; unsupported
+or malformed payloads are marked in the details. Request capture and generated
+output are each capped at 1 MiB, with an explicit truncation notice. Provider
+token counts are shown as reported, including cache counters in details;
+missing usage stays unknown. No token or cost estimates are invented.
+
+Payload capture applies to new calls after the gateway is updated. Older calls
+remain inspectable as metadata, with a notice when their payload is unavailable.
+Headers and query values retain their redactions. Captured prompts and output
+persist alongside the audit logs under `events/llm`; log retention must also
+account for those files.
+
+The UI runs as the operator and receives a read-only stream from a narrowly
+authorized collector; it needs no Docker socket or credentials. Use an
+interactive terminal (`ssh -t` for a remote command). Run `fen update` after
+updating the source to install the dashboard and its collector permission.
 
 ## Install and update
 
@@ -203,7 +320,7 @@ flowchart LR
 * Agents reach gateway ports 8080/8081. Only the gateway reaches the browser and credential services. Nothing is published to a host port.
 * HTTPS is intercepted using a local CA. Agents receive its **public certificate**; only the gateway receives its signing key. Applications with certificate pinning or no HTTP proxy support fail instead of bypassing inspection.
 * The gateway validates upstream certificates, rejects unknown clients, associates source IPs with runs, and authenticates MCP calls with temporary per-run tokens. Browser containers cannot call credential-bearing MCP routes.
-* Agents have disposable writable roots and passwordless sudo, with a bounded set of filesystem/user-management capabilities. They receive no network-administration, raw-socket or general system-administration capabilities, host devices, Docker socket, or host administrator files. Docker's default seccomp/AppArmor confinement and resource limits remain in effect.
+* Agents have disposable writable roots and passwordless sudo, with a bounded set of filesystem/user-management capabilities. By default they receive no network-administration, raw-socket or general system-administration capabilities, host devices, Docker socket, or host administrator files. Explicit `--add docker` grants host Docker access beyond this boundary. Docker's default seccomp/AppArmor confinement and resource limits remain in effect for the agent container.
 * The gateway, browsers and credential services retain non-root users, dropped capabilities, `no-new-privileges` and read-only roots.
 
 The firewall loads before Docker at boot. Reloads replace Fen's own nftables tables atomically and do not flush unrelated rules. `fen run` refuses to start without the firewall tables and a healthy gateway. A failed gateway or audit write prevents onward requests. Host root remains trusted and can change these controls.
@@ -259,7 +376,7 @@ sudo fen gc
 
 `urls` emits JSONL containing time, run ID, role, method and URL. `events` emits the full versioned event stream. Records live in `/var/lib/fen/events/YYYY-MM-DD.jsonl`. They include HTTP requests and response headers, inference, MCP routes and browser resources/redirects. This is a request history, not just a list of top-level pages.
 
-Authorization/cookie/credential headers, URL user information and query values are redacted. Request/response bodies and WebSocket messages are not recorded. Paths and other headers can still contain sensitive data. Keep logs private.
+Authorization/cookie/credential headers, URL user information and query values are redacted. Model request payloads and generated output are captured separately for the dashboard; other HTTP and WebSocket bodies are not recorded. Paths, headers, prompts and generated output can contain private data. Keep logs private.
 
 Daily files and browser artifacts are **not automatically deleted**. Arrange disk alerts, backup and explicit archival/retention. A full audit disk stops forwarding. Browser output is at `/var/lib/fen/runs/RUN_ID/artifacts`; the corresponding agent sees the same files at `/artifacts`.
 
@@ -270,7 +387,7 @@ sudo python3 /opt/fen/monitors/watch.py --deny-host example.com
 # Add --enforce to actually update the policy. Default is observation only.
 ```
 
-There is no dashboard or AI monitor yet. The log schema, run IDs and policy file provide their integration points. Async decisions cannot retract bytes already delivered; use a preconfigured blocked-host policy for prevention. Shared Google/Missive outbound calls are attributed to the service, while the incoming MCP call is attributed to the run.
+`fen dashboard` displays agents, model calls and network activity. The log schema, run IDs and policy file also provide integration points for an AI monitor. Async decisions cannot retract bytes already delivered; use a preconfigured blocked-host policy for prevention. Shared Google/Missive outbound calls are attributed to the service, while the incoming MCP call is attributed to the run.
 
 ## Development and verification
 

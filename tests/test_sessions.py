@@ -72,18 +72,18 @@ class SessionTests(unittest.TestCase):
                     patch.object(fen.sys.stdin, "isatty", return_value=interactive), \
                     patch.object(fen.sys.stdout, "isatty", return_value=interactive), \
                     patch.object(fen, "start_session") as start, \
-                    patch.object(fen.subprocess, "run", return_value=subprocess.CompletedProcess([], 23)) as run:
+                    patch.object(fen.os, "execvp", return_value=23) as execute:
                 self.assertEqual(fen.main(args), 23)
-                self.assertEqual(run.call_args.args[0], ["sudo", *fen.controller_args(args)])
+                execute.assert_called_once_with("sudo", ["sudo", *fen.controller_args(args)])
                 start.assert_not_called()
 
     def test_root_drops_to_operator_before_starting_a_multiplexer(self):
         with patch.object(fen.os, "geteuid", return_value=0), \
                 patch.object(fen, "load", return_value={"user": "operator"}), \
                 patch.object(fen.pwd, "getpwnam", return_value=argparse.Namespace(pw_uid=1000)), \
-                patch.object(fen.subprocess, "run") as run, patch.object(fen, "start_session") as start:
+                patch.object(fen.os, "execvp") as execute, patch.object(fen, "start_session") as start:
             fen.main(["manage", "--detach", "claude"])
-        self.assertEqual(run.call_args.args[0][:4], ["runuser", "-u", "operator", "--"])
+        self.assertEqual(execute.call_args.args[1][:4], ["runuser", "-u", "operator", "--"])
         start.assert_not_called()
 
     def test_listing_both_backends_and_resuming_by_run_id(self):
@@ -95,23 +95,30 @@ class SessionTests(unittest.TestCase):
                 patch.object(fen.subprocess, "run", side_effect=outputs):
             sessions = fen.list_sessions()
         self.assertEqual(len(sessions), 2)
-        for session, expected in [(sessions[0], ["attach-session", "-d", "-t", "=" + "fen-" + RUN]),
-                                  (sessions[1], ["screen", "-d", "-r", "123.fen-" + RUN])]:
+        for number, (session, expected) in enumerate([
+                (sessions[0], ["attach-session", "-d", "-t", "=" + "fen-" + RUN]),
+                (sessions[1], ["screen", "-d", "-r", "123.fen-" + RUN])], 1):
             with patch.object(fen, "list_sessions", return_value=[session]), \
                     patch.object(fen.sys.stdin, "isatty", return_value=True), \
                     patch.object(fen.sys.stdout, "isatty", return_value=True), \
                     patch.object(fen.subprocess, "run") as run:
                 fen.resume_session(RUN)
+                with patch.object(fen, "list_sessions", return_value=sessions):
+                    fen.resume_session(str(number))
             self.assertEqual(run.call_args.args[0][-len(expected):], expected)
 
-    def test_ambiguous_resume_does_not_pick_an_agent(self):
-        sessions = [{"name": "fen-one", "backend": "tmux", "target": "=fen-one", "attached": False}] * 2
-        with redirect_stdout(io.StringIO()), patch.object(fen, "list_sessions", return_value=sessions), \
-                patch.object(fen.sys.stdin, "isatty", return_value=True), \
-                patch.object(fen.sys.stdout, "isatty", return_value=True), \
+    def test_resume_without_argument_lists_numbered_sessions(self):
+        sessions = [{"name": "fen-one", "backend": "tmux", "target": "=fen-one", "attached": False},
+                    {"name": "fen-two", "backend": "screen", "target": "12.fen-two", "attached": True}]
+        with redirect_stdout(io.StringIO()) as out, patch.object(fen, "list_sessions", return_value=sessions), \
                 patch.object(fen.subprocess, "run") as run:
-            with self.assertRaisesRegex(ValueError, "Choose an agent"):
-                fen.resume_session(None)
+            self.assertEqual(fen.resume_session(None), 0)
+            for number in ("0", "3"):
+                with self.assertRaisesRegex(ValueError, "No session numbered"):
+                    fen.resume_session(number)
+        self.assertIn("  1 fen-one", out.getvalue())
+        self.assertIn("  2 fen-two", out.getvalue())
+        self.assertIn("fen resume NUMBER", out.getvalue())
         run.assert_not_called()
 
     def test_control_characters_and_invalid_ids_are_rejected_before_execution(self):
@@ -140,20 +147,57 @@ class SessionTests(unittest.TestCase):
             root = Path(tmp) / "project"
             root.mkdir()
             (root / "escape").symlink_to(Path(tmp), target_is_directory=True)
-            with self.assertRaisesRegex(ValueError, "escapes"):
-                fen.management_request({"workspace": str(root)}, {
+            with patch.object(fen, "workspace_mount", return_value=root), self.assertRaisesRegex(ValueError, "symlinks"):
+                fen.management_request({"workspace": str(root), "run_id": RUN, "workspace_pinned": True}, {
                     "action": "run", "tool": "codex", "workspace": "/workspace/escape"})
 
-    def test_manager_starts_a_detached_worker_with_translated_workspace(self):
+    def test_manager_pins_workspace_before_detached_startup(self):
         with tempfile.TemporaryDirectory() as tmp:
-            workspace = Path(tmp) / "project"
-            workspace.mkdir()
-            with patch.object(fen, "CFG", {"home": tmp}), \
-                    patch.object(fen, "operator_command", return_value=subprocess.CompletedProcess([], 0, RUN + "\n")) as run:
-                result = fen.management_request({"workspace": str(workspace)}, {
-                    "action": "run", "tool": "claude", "workspace": "/workspace", "command": ["prompt ; '$x'"]})
-        self.assertEqual(result, {"run_id": RUN})
-        self.assertEqual(run.call_args.args[-6:], ("run", "--detach", "--workspace", str(workspace), "claude", "prompt ; '$x'"))
+            root = Path(tmp) / "project"
+            workspace = root / "child"
+            workspace.mkdir(parents=True)
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            expected = workspace.stat().st_ino
+            pinned = []
+
+            def pin(fd, run_id, display):
+                workspace.rename(root / "moved")
+                workspace.symlink_to(outside, target_is_directory=True)
+                self.assertEqual(os.fstat(fd).st_ino, expected)
+                self.assertNotEqual(os.fstat(fd).st_ino, workspace.stat().st_ino)
+                pinned.append(os.dup(fd))
+
+            def launch(*args, **kwargs):
+                # Startup only receives an opaque pin, never the swapped path.
+                self.assertNotIn(str(workspace), args)
+                self.assertEqual(os.fstat(pinned[0]).st_ino, expected)
+                return subprocess.CompletedProcess([], 0, RUN + "\n")
+
+            try:
+                with patch.object(fen, "workspace_mount", return_value=root), \
+                        patch.object(fen, "new_run_id", return_value=RUN), \
+                        patch.object(fen, "pin_workspace", side_effect=pin), \
+                        patch.object(fen, "operator_command", side_effect=launch) as run:
+                    result = fen.management_request({"workspace": str(root), "run_id": RUN, "workspace_pinned": True}, {
+                        "action": "run", "tool": "claude", "workspace": "/workspace/child", "command": ["prompt ; '$x'"]})
+                self.assertEqual(result, {"run_id": RUN})
+                self.assertEqual(run.call_args.args[-8:], (
+                    "run", "--detach", "--run-id", RUN, "--workspace-pin", RUN, "claude", "prompt ; '$x'"))
+            finally:
+                for fd in pinned:
+                    os.close(fd)
+
+    def test_pinned_startup_never_resolves_original_workspace(self):
+        with patch.object(fen.shutil, "which", return_value="tmux"), \
+                patch.object(Path, "resolve", side_effect=AssertionError("must not resolve a user path")), \
+                patch.object(fen.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                redirect_stdout(io.StringIO()):
+            fen.start_session(self.args(workspace_pin=RUN, run_id=RUN, detach=True))
+        child = shlex.split(run.call_args.args[0][-1])
+        self.assertIn("--workspace-pin", child)
+        self.assertNotIn("--workspace", child)
+        self.assertEqual(run.call_args.kwargs["cwd"], Path("/"))
 
     def test_kill_never_signals_a_reused_pid(self):
         record = {"run_id": RUN, "launcher_pid": os.getpid(), "launcher_start": "not-this-process",
@@ -212,7 +256,9 @@ class SessionTests(unittest.TestCase):
                         patch.dict(os.environ, {"FEN_AGENT": tool}), \
                         patch.object(sys, "argv", ["fen-entrypoint", "hello"]), \
                         patch.object(Path, "read_text", side_effect=[
-                            json.dumps({"token": "test", "mcps": [], "manager": manager}), "manager instructions"]), \
+                            json.dumps({"token": "test", "mcps": [], "manager": manager}),
+                            *(['[mcp_servers.fen]\ncommand="python3"'] if tool == 'codex' else []),
+                            "manager instructions"]), \
                         patch.object(os, "execvp") as execute:
                     runpy.run_path(str(entrypoint))
                 executable, args = execute.call_args.args

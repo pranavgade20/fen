@@ -23,6 +23,17 @@ RUN printf '%s\n' \
       > /etc/apt/apt.conf.d/80fen-proxy
 COPY entrypoint.py /usr/local/bin/fen-entrypoint
 COPY --chmod=755 fen-client.py /usr/local/bin/fen
+COPY --chmod=755 github.py /usr/local/bin/gh
+COPY mcp.py /usr/local/lib/fen/mcp.py
+COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+RUN ln -s /run/fen/docker.sock /var/run/docker.sock \
+    && git config --system credential.https://github.com.helper '' \
+    && git config --system --add credential.https://github.com.helper '!gh auth git-credential' \
+    && git config --system credential.https://gist.github.com.helper '' \
+    && git config --system --add credential.https://gist.github.com.helper '!gh auth git-credential' \
+    && git config --system url.https://github.com/.insteadOf 'git@github.com:' \
+    && git config --system --add url.https://github.com/.insteadOf 'ssh://git@github.com/'
 COPY manager-instructions.txt /usr/local/share/fen-manager.txt
 ENV FEN_AGENT=${AGENT}
 USER 1000:1000

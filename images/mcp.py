@@ -1,0 +1,146 @@
+"""Stable MCP discovery/call tools for providers granted during a conversation."""
+import http.client
+import json
+from pathlib import Path
+import sys
+import uuid
+
+LIMIT = 32 * 1024 * 1024
+TOOLS = [
+    {"name": "list_tools", "description":
+     "Discover the current Fen MCP grants. Without server, list enabled providers. "
+     "With server, list its tools and their schemas. Use this after the operator adds an MCP to this running session.",
+     "inputSchema": {"type": "object", "properties": {
+         "server": {"type": "string"}, "cursor": {"type": "string"}}, "additionalProperties": False}},
+    {"name": "call_tool", "description":
+     "Call a tool from a currently granted Fen MCP provider, including providers added during this session. "
+     "Use list_tools first to discover the tool's schema.",
+     "inputSchema": {"type": "object", "properties": {
+         "server": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "object"}},
+         "required": ["server", "name", "arguments"], "additionalProperties": False}},
+]
+
+
+class Bridge:
+    def __init__(self, config=Path('/run/fen/client.json'), host='gateway', port=8081):
+        self.config, self.host, self.port = Path(config), host, port
+        self.sessions = {}
+
+    def exchange(self, server, method, params, config, notification=False):
+        ident = uuid.uuid4().hex
+        message = {'jsonrpc': '2.0', 'method': method, 'params': params}
+        if not notification:
+            message['id'] = ident
+        headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
+                   'X-Agent-Key': config['token']}
+        session, version = self.sessions.get(server, (None, None))
+        if session:
+            headers['Mcp-Session-Id'] = session
+        if version:
+            headers['MCP-Protocol-Version'] = version
+        connection = http.client.HTTPConnection(self.host, self.port, timeout=120)
+        try:
+            connection.request('POST', '/mcp/' + server, json.dumps(message).encode(), headers)
+            response = connection.getresponse()
+            if not 200 <= response.status < 300:
+                self.sessions.pop(server, None)
+                raise ValueError(f'{server}: MCP request failed (HTTP {response.status})')
+            if notification:
+                return {}
+            session = response.getheader('Mcp-Session-Id') or session
+            if 'text/event-stream' in response.getheader('Content-Type', ''):
+                size, data = 0, []
+                while True:
+                    line = response.readline(LIMIT - size + 1)
+                    size += len(line)
+                    if size > LIMIT:
+                        raise ValueError('MCP response exceeds 32 MiB')
+                    if not line:
+                        raise ValueError('MCP stream ended without a response')
+                    if line.strip() == b'' and data:
+                        value = json.loads(b'\n'.join(data))
+                        data = []
+                        if value.get('id') == ident:
+                            break
+                    elif line.startswith(b'data:'):
+                        data.append(line[5:].lstrip(b' ').rstrip(b'\r\n'))
+            else:
+                data = response.read(LIMIT + 1)
+                if len(data) > LIMIT:
+                    raise ValueError('MCP response exceeds 32 MiB')
+                value = json.loads(data)
+            if value.get('id') != ident:
+                raise ValueError('Unexpected MCP response ID')
+            if 'error' in value:
+                raise ValueError(str(value['error'].get('message', 'MCP request failed')))
+            result = value['result']
+            self.sessions[server] = (session, result.get('protocolVersion', version))
+            return result
+        finally:
+            connection.close()
+
+    def remote(self, server, method, params, config):
+        if not isinstance(server, str) or server not in config['mcps']:
+            raise ValueError('MCP is not granted; use list_tools to see current grants')
+        # Never permit a path supplied by the caller, even with a malformed config.
+        if not server.isidentifier():
+            raise ValueError('Invalid MCP name')
+        if server not in self.sessions:
+            self.exchange(server, 'initialize', {
+                'protocolVersion': '2025-03-26', 'capabilities': {},
+                'clientInfo': {'name': 'fen-live-capabilities', 'version': '1'}}, config)
+            self.exchange(server, 'notifications/initialized', {}, config, notification=True)
+        return self.exchange(server, method, params, config)
+
+    def handle(self, request):
+        method, params = request.get('method'), request.get('params', {})
+        if not isinstance(params, dict):
+            raise ValueError('Expected an object for params')
+        if method == 'initialize':
+            return {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}},
+                    'serverInfo': {'name': 'fen', 'version': '1'}}
+        if method == 'ping':
+            return {}
+        if method == 'tools/list':
+            return {'tools': TOOLS}
+        if method != 'tools/call':
+            raise ValueError('Unsupported method')
+        config = json.loads(self.config.read_text())
+        self.sessions = {name: value for name, value in self.sessions.items() if name in config['mcps']}
+        args = params.get('arguments', {})
+        if not isinstance(args, dict):
+            raise ValueError('Expected an arguments object')
+        if params.get('name') == 'list_tools':
+            server = args.get('server')
+            value = {'servers': config['mcps']} if server is None else self.remote(
+                server, 'tools/list', {k: args[k] for k in ('cursor',) if k in args}, config)
+            return {'content': [{'type': 'text', 'text': json.dumps(value)}]}
+        if params.get('name') == 'call_tool':
+            if not isinstance(args.get('name'), str) or not isinstance(args.get('arguments'), dict):
+                raise ValueError('Expected a tool name and arguments object')
+            return self.remote(args.get('server'), 'tools/call',
+                               {'name': args['name'], 'arguments': args['arguments']}, config)
+        raise ValueError('Unknown tool')
+
+
+def main():
+    bridge = Bridge()
+    while line := sys.stdin.buffer.readline(LIMIT + 1):
+        if len(line) > LIMIT:
+            raise ValueError('MCP input exceeds 32 MiB')
+        request = json.loads(line)
+        if 'id' not in request:
+            continue
+        response = {'jsonrpc': '2.0', 'id': request['id']}
+        try:
+            response['result'] = bridge.handle(request)
+        except (ValueError, OSError, KeyError, TypeError, http.client.HTTPException) as error:
+            if request.get('method') == 'tools/call':
+                response['result'] = {'isError': True, 'content': [{'type': 'text', 'text': str(error)}]}
+            else:
+                response['error'] = {'code': -32602, 'message': str(error)}
+        print(json.dumps(response), flush=True)
+
+
+if __name__ == '__main__':
+    main()

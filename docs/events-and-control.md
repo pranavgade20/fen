@@ -1,6 +1,6 @@
 # Event and control contract, version 1
 
-Audit files are UTF-8 JSONL, one complete event per line, named by UTC day. Files are append-only from the application's perspective, not cryptographically tamper-proof. Host root and the gateway remain trusted. A future dashboard should read this volume read-only and must not receive gateway secrets or the Docker socket.
+Audit files are UTF-8 JSONL, one complete event per line, named by UTC day. Files are append-only from the application's perspective, not cryptographically tamper-proof. Host root and the gateway remain trusted. The dashboard reads these logs through a read-only collector and receives neither gateway secrets nor the Docker socket.
 
 Common fields:
 
@@ -18,17 +18,19 @@ Common fields:
 Event types:
 
 * `connect`: TLS CONNECT hostname and port. Inner HTTP requests have separate flow IDs.
-* `request`: `lane` (`network`, `inference`, `mcp`), `method`, redacted `url`, and redacted `headers`.
+* `request`: `lane` (`network`, `inference`, `mcp`), `method`, redacted `url`, redacted `headers`, and `llm` (`responses`, `chat`, `messages`, or null).
 * `response_headers`: `status`, original redacted `url`, upstream `route` and redacted `headers`.
 * `complete`: status after a completed HTTP response.
 * `denied`: policy/authentication failure and `reason`.
 * `terminated`: an active flow killed by the asynchronous policy watcher.
 * `error`: upstream transport failure; deliberately omits exception text that might contain secrets.
-* `websocket_end`: end of an upgraded connection. WebSocket bodies are not logged.
+* `websocket_end`: end of an upgraded connection.
+* `llm_start`: a model call on a Responses WebSocket, with a distinct `call_id`, method `WS`, and `transport: websocket`. Handshakes and `generate: false` warmups do not create calls.
+* `llm_update`: model, cumulative server `usage`, and completion/error `result` when available. HTTP `call_id` equals `flow_id`; WebSocket turns append a sequence number. Events retain the underlying network `flow_id` for correlation.
 
 Headers are ordered `[name, value]` pairs so duplicate headers survive. Query parameter names survive but every query value becomes `[REDACTED]`. Sensitive-header names use a conservative credential-related pattern. URL paths, arbitrary header values, and resource names may contain private information.
 
-MCP routing rewrites a request's destination after its incoming audit event. `response_headers.route` records the upstream hostname. The gateway does not parse request bodies, so a `/mcp/gmail` event does not name the specific tool or include its arguments. Shared service outbound requests cannot yet be correlated reliably to the originating run.
+MCP routing rewrites a request's destination after its incoming audit event. `response_headers.route` records the upstream hostname. The gateway does not parse MCP request bodies, so a `/mcp/gmail` event does not name the specific tool or include its arguments. Shared service outbound requests cannot yet be correlated reliably to the originating run.
 
 ## Policy
 
@@ -54,7 +56,7 @@ Shared MCP services may finish operations that were dispatched before a run was 
 
 ## Agent management
 
-`fen ls`, `fen read RUN_ID`, `fen write RUN_ID`, and `fen kill RUN_ID` operate
+`fen ls`, `fen read RUN_ID`, `fen write RUN_ID`, `fen patch`, and `fen kill RUN_ID` operate
 on the host's registered runs. `kill` stops the launcher before removing the
 agent and browser, while preserving artifacts. `stop` remains available for
 existing administrative scripts.
@@ -63,10 +65,33 @@ existing administrative scripts.
 Fen runs for the configured operator account. A per-manager Unix socket is
 mounted at `/run/fen-management/fen.sock`; ordinary workers receive an empty
 directory at this mount point. The host controller accepts only list, start,
-read, write, and kill requests. Worker startup accepts workspace paths beneath
-the manager's `/workspace` and maps them to the host after validation. It cannot
-start another manager or change credentials, policy, Docker configuration, or
-arbitrary host mounts.
+read, write, patch, and kill requests. Worker startup accepts workspace paths beneath
+the manager's `/workspace`. The controller walks from the manager's pinned
+workspace using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`, then
+bind-mounts the chosen directory under root-controlled runtime state. Detached
+launchers receive a single-use pin ID, not a mutable workspace pathname. The
+pin survives manager exit and is removed after the worker's containers stop.
+Abandoned startup pins can be reclaimed with `sudo fen gc`. The manager cannot
+start another manager or change host credential storage, policy, or arbitrary
+worker mounts through the broker. Adding a capability to a worker requires
+that the manager currently hold that capability. Host-authorized Docker access
+provides broader host control independently of the management broker.
+
+Each new run has a host-only `runs/RUN_ID/control.sock` for synchronous capability
+patches. It is outside all container mounts. Updates serialize through the run's
+controller and the registry lock, and update the per-run client configuration
+and gateway grant list. `mcp:NAME` drops also terminate active MCP streams on the
+next policy check; already-dispatched service operations may still complete.
+The stable `fen` MCP discovery/call bridge reads the current grant list on every
+call, allowing live additions in clients that cache native tool catalogs.
+
+The optional Docker socket is a per-run relay in the read-only config mount,
+owned by UID 1000 with mode 0600. Dropping Docker closes the listener and every
+existing relay connection. The optional GitHub token is a separate mode-0600
+file, never part of registry records, Docker environment variables, or command
+arguments. The `gh` wrapper reads it for each invocation; the Git credential
+helper uses the same wrapper. Dropping a grant cannot revoke copied credentials
+or undo host actions already performed through Docker.
 
 Terminal operations run as the operator through tmux or screen, with bounded
 text input and serialized operations per run. Reading returns a snapshot of
@@ -74,3 +99,44 @@ terminal text and scrollback; writing pastes text and submits Enter. These
 operations do not infer whether an agent is idle or whether a task completed.
 The manager socket is removed when its launcher exits; workers it started have
 independent launchers and remain running.
+
+## Dashboard
+
+`fen dashboard` is an unprivileged curses UI. Its internal `dashboard --stream`
+collector reads only the registry and audit files, emitting snapshots once per
+second over a pipe. The UI can send a call ID over the collector's input pipe
+to read that call's captured payload; IDs cannot specify arbitrary paths and
+symlink capture files/directories are rejected. Only that exact collector invocation is added to the
+operator's passwordless sudo commands; the UI has no command execution controls.
+
+The reader tails the two newest daily JSONL files incrementally, starts within
+the last 2 MiB of each, and reads at most 4 MiB per refresh. Incomplete appended
+lines are retried; malformed or oversized lines are counted and skipped.
+Requests and lifecycle events are joined by `flow_id`, retaining at most 1,000
+flows. Completed HTTP responses do not overwrite denied/error states.
+Successful CONNECT events are omitted from request tables to avoid counting
+TLS setup as another HTTP request; rejected CONNECTs remain visible.
+
+The LLM Calls tab uses an exact generation-endpoint allowlist, independently
+of the broader `inference` lane. Older logs use the same allowlist to classify
+POST requests; health, auth, model listing and token counting are excluded.
+WebSocket model turns appear individually here; their HTTP handshake remains
+in Network. Network includes every lane. Shared services retain their service
+identity without attributing their requests to a particular run.
+
+Model payloads are stored in `events/llm/CALL_ID.json`, with mode 0600. These
+files contain request JSON, generated text/tool calls, model, server-reported
+token usage and capture notes. They are updated atomically during streaming
+and read only on demand by the collector. Prompts and output are private
+content; headers and query values still receive their usual redactions.
+Body capture forwards the original HTTP chunks and WebSocket messages unchanged.
+Request copies (encoded and decoded) and output text are each limited to 1 MiB;
+large SSE events are skipped with a note and decoding stops after 64 MiB per
+response. Unsupported content encodings and truncation are explicit in details.
+Usage fields are cumulative counters, not a sum of token-count updates. Missing
+counts remain unknown. No per-token IDs or costs are inferred.
+
+New calls receive payload capture after the gateway update. Existing audit
+records cannot recover old prompts/output. Retention of daily JSONL files and
+per-call JSON files is an operator decision. Terminal control characters in
+captured content are displayed as text, never executed.

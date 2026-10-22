@@ -1,7 +1,7 @@
 """Single audited exit for sandbox HTTP(S), inference, and MCP traffic.
 
 The kernel firewall is the enforcement boundary. This addon adds identity,
-credential injection, destination checks, and metadata-only audit logs.
+credential injection, destination checks, and request/model-call audit logs.
 """
 import asyncio
 import hmac
@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import runpy
 import socket
 import time
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
@@ -22,6 +23,7 @@ from mitmproxy import http
 
 SENSITIVE = re.compile(r"authorization|cookie|token|secret|password|key|credential|signature", re.I)
 PROVIDERS = {"api.openai.com", "api.anthropic.com"}
+LLM = runpy.run_path(str(Path(__file__).with_name('llm.py')))
 
 
 def fail_closed(method):
@@ -87,6 +89,8 @@ class Gateway:
         self.policy_mtime = None
         self.policy = {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}
         self.active = {}
+        self.llm_calls = {}
+        self.llm_directory = Path(os.environ.get('FEN_LLM_LOGS', '/logs/llm'))
         self.watcher = None
         self.refresh_policy()
         self.audit = audit or logging.getLogger("agent-audit")
@@ -115,7 +119,11 @@ class Gateway:
         self.refresh_policy()
         client = flow.metadata.get("fen_client") or self.client(flow) or {}
         host = flow.request.host.lower().rstrip(".")
-        return (client.get("run_id") in self.policy["blocked_runs"] or
+        current = self.client(flow) or {}
+        mcp = flow.metadata.get('fen_mcp')
+        return ((mcp is not None and (current.get('run_id') != client.get('run_id') or
+                                     mcp not in current.get('mcps', []))) or
+                client.get("run_id") in self.policy["blocked_runs"] or
                 any(host == d or host.endswith("." + d) for d in self.policy["blocked_hosts"]))
 
     @fail_closed
@@ -125,6 +133,7 @@ class Gateway:
             for flow in list(self.active.values()):
                 if self.blocked(flow) and flow.killable:
                     self.log(flow, "terminated", reason="monitor policy")
+                    self.finish_llm(flow, 'terminated')
                     flow.kill()
                     self.active.pop(flow.id, None)
             await asyncio.sleep(0.25)
@@ -164,6 +173,29 @@ class Gateway:
                                           {"content-type": "application/json", "cache-control": "no-store"})
         self.log(flow, "denied", reason=message)
 
+    def start_llm(self, flow, kind, call_id=None):
+        call_id = call_id or flow.id
+        capture = LLM['Capture'](self.llm_directory, call_id, kind,
+            lambda summary: self.log(flow, 'llm_update', call_id=call_id, llm=kind,
+                url=flow.metadata.get('fen_url'), method='WS' if flow.metadata.get('fen_llm_websocket') else flow.request.method,
+                transport='websocket' if flow.metadata.get('fen_llm_websocket') else 'http', **summary))
+        self.llm_calls[flow.id] = capture
+        return capture
+
+    def finish_llm(self, flow, state=None):
+        capture = self.llm_calls.pop(flow.id, None)
+        if capture:
+            if state:
+                capture.data['result'] = state
+            capture.save(force=True)
+
+    def body_tap(self, capture, direction, message):
+        tap = LLM['BodyTap'](capture, direction, message.headers.get('content-encoding', ''),
+                             'text/event-stream' in message.headers.get('content-type', ''))
+        # Stream callbacks run outside mitmproxy's event hooks; audit writes
+        # retain the same fail-closed behavior as the rest of the gateway.
+        return fail_closed(tap)
+
     async def public_address(self, host, port):
         answers = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
         addresses = {item[4][0] for item in answers}
@@ -201,8 +233,14 @@ class Gateway:
         lane = ('mcp' if flow.request.path.startswith('/mcp/') else 'inference') if api else (
             "inference" if flow.request.host in PROVIDERS or (flow.request.host == "chatgpt.com" and flow.request.path.startswith("/backend-api/")) else "network")
         url = 'http://gateway:8081' + flow.request.path if api else flow.request.url
+        kind = LLM['protocol'](flow.request.method, url)
+        websocket = kind == 'responses' and flow.request.method == 'GET' and flow.request.headers.get('upgrade', '').lower() == 'websocket'
+        if flow.request.method == 'GET' and not websocket:
+            kind = None
+        flow.metadata['fen_llm_kind'] = kind
+        flow.metadata['fen_llm_websocket'] = websocket
         self.log(flow, "request", lane=lane, method=flow.request.method, url=redact_url(url),
-                 headers=redact_headers(flow.request.headers))
+                 headers=redact_headers(flow.request.headers), llm=kind if not websocket else None)
         flow.metadata["fen_url"] = redact_url(url)
         if not client:
             self.deny(flow, "Unknown client")
@@ -242,6 +280,7 @@ class Gateway:
                 req.headers["authorization" if provider == "openai" else "x-api-key"] = ("Bearer " if provider == "openai" else "") + key
             elif path.startswith("/mcp/"):
                 name = path[len("/mcp/"):]
+                flow.metadata['fen_mcp'] = name
                 if name not in client.get("mcps", []):
                     self.deny(flow, "MCP is not granted to this agent")
                     return
@@ -288,7 +327,16 @@ class Gateway:
             self.deny(flow, "Upstream blocked by monitor policy")
             return
         self.active[flow.id] = flow
-        req.stream = True
+        req.stream = self.body_tap(self.start_llm(flow, kind), 'request', req) if kind and not websocket else True
+
+    @fail_closed
+    def request(self, flow):
+        # Covers non-streamed synthetic/replayed bodies as well as normal EOF.
+        capture = self.llm_calls.get(flow.id)
+        if capture and capture.data['request'] is None and flow.request.raw_content:
+            capture.request(flow.request.raw_content[:LLM['PAYLOAD_LIMIT']],
+                            flow.request.headers.get('content-encoding', ''),
+                            len(flow.request.raw_content) > LLM['PAYLOAD_LIMIT'])
 
     @fail_closed
     def responseheaders(self, flow):
@@ -296,21 +344,65 @@ class Gateway:
                  url=flow.metadata.get("fen_url"), route=flow.metadata.get("route"),
                  headers=redact_headers(flow.response.headers))
         # SSE, downloads, and uploads must not be buffered in memory.
-        flow.response.stream = True
+        capture = self.llm_calls.get(flow.id)
+        flow.response.stream = self.body_tap(capture, 'response', flow.response) if capture else True
 
     @fail_closed
     def response(self, flow):
+        capture = self.llm_calls.get(flow.id)
+        if capture and flow.response.raw_content:
+            tap = self.body_tap(capture, 'response', flow.response)
+            tap(flow.response.raw_content)
+            tap(b'')
+        self.finish_llm(flow)
         self.log(flow, "complete", status=flow.response.status_code)
         if not flow.websocket:
             self.active.pop(flow.id, None)
 
     @fail_closed
+    def websocket_message(self, flow):
+        if not flow.metadata.get('fen_llm_websocket'):
+            return
+        message = flow.websocket.messages[-1]
+        if not message.is_text:
+            return
+        value = LLM['json_object'](message.content) if len(message.content) <= 16 * LLM['PAYLOAD_LIMIT'] else None
+        if not value:
+            capture = self.llm_calls.get(flow.id)
+            if capture:
+                capture.note('Malformed or oversized WebSocket message omitted (limit 16 MiB).')
+                capture.save(force=True)
+            return
+        if message.from_client:
+            if value.get('type') != 'response.create':
+                return
+            self.finish_llm(flow, 'interrupted')
+            # Codex also sends generation-free connection warmups.
+            if value.get('generate') is False:
+                return
+            number = flow.metadata.get('fen_llm_turn', 0) + 1
+            flow.metadata['fen_llm_turn'] = number
+            call_id = flow.id + '-' + str(number)
+            self.log(flow, 'llm_start', call_id=call_id, llm='responses', method='WS',
+                     url=flow.metadata.get('fen_url'), lane='inference', transport='websocket')
+            capture = self.start_llm(flow, 'responses', call_id)
+            capture.request(message.content[:LLM['PAYLOAD_LIMIT']], truncated=len(message.content) > LLM['PAYLOAD_LIMIT'])
+        else:
+            capture = self.llm_calls.get(flow.id)
+            if capture:
+                capture.response(value)
+                if capture.finished:
+                    self.finish_llm(flow)
+
+    @fail_closed
     def websocket_end(self, flow):
+        self.finish_llm(flow, 'interrupted')
         self.log(flow, "websocket_end")
         self.active.pop(flow.id, None)
 
     @fail_closed
     def error(self, flow):
+        self.finish_llm(flow, 'error')
         self.log(flow, "error", reason="upstream transport failure")
         self.active.pop(flow.id, None)
 
