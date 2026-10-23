@@ -36,6 +36,7 @@ MACOS = sys.platform == "darwin"
 STATE = Path.home() / ".fen/state" if MACOS else Path("/var/lib/fen")
 PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 OPERATOR_UID = os.getuid() if MACOS else 1000
+ADMIN = "" if MACOS else "sudo "  # How to spell administrative commands in messages
 CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
@@ -614,18 +615,40 @@ def docker_relay(record):
     return Relay(STATE / "runs" / record["run_id"] / "config/docker.sock", DOCKER_SOCKET)
 
 
+class Browser:
+    """A run's browser container, present only while Playwright is granted."""
+
+    def __init__(self, record):
+        self.container = record["browser_container"]
+        # The browser mounts no workspace; the path only satisfies Compose interpolation.
+        compose("run", "--rm", "-d", "--no-deps", "--name", self.container,
+                "--label", "fen.run=" + record["run_id"], "browser",
+                env=runtime_env(record, record["workspace"]), stdout=subprocess.DEVNULL)
+        try:
+            wait_healthy(self.container)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        subprocess.run(["docker", "rm", "-f", self.container],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 @contextmanager
 def capability_server(record, token=None):
     directory = STATE / "runs" / record["run_id"]
-    relay = None
+    relay = browser = None
 
     def apply(selected, credential):
-        nonlocal relay
+        nonlocal relay, browser
         old = capabilities(record)
-        created = None
+        created = started = None
         try:
             if "docker" in selected and relay is None:
                 created = docker_relay(record)
+            if "mcp:playwright" in selected and browser is None:
+                started = Browser(record)
             with locked():
                 registry = load(STATE / "registry.json", {})
                 current = registry.get(record["run_id"])
@@ -658,12 +681,18 @@ def capability_server(record, token=None):
                 record.update(updated)
             if created:
                 relay = created
+            if started:
+                browser = started
             if "docker" not in selected and relay:
                 relay.close()
                 relay = None
+            if "mcp:playwright" not in selected and browser:
+                browser.close()
+                browser = None
         except BaseException:
-            if created:
-                created.close()
+            for handle in (created, started):
+                if handle:
+                    handle.close()
             raise
         return {"run_id": record["run_id"], "capabilities": selected, "changed": selected != old}
 
@@ -690,8 +719,9 @@ def capability_server(record, token=None):
         with request_server(directory / "control.sock", dispatch):
             yield
     finally:
-        if relay:
-            relay.close()
+        for handle in (relay, browser):
+            if handle:
+                handle.close()
         (directory / "config/github-token").unlink(missing_ok=True)
 
 
@@ -1377,7 +1407,7 @@ def run_agent(args):
                 command("nft", "list", "table", family, "fen", stdout=subprocess.DEVNULL)
         gateway_id = compose("ps", "-q", "gateway", capture_output=True, text=True).stdout.strip()
         if not gateway_id or inspect(gateway_id)["State"].get("Health", {}).get("Status") != "healthy":
-            raise ValueError("Gateway is not healthy; run sudo fen up first")
+            raise ValueError(f"Gateway is not healthy; run {ADMIN}fen up first")
         prepare_login_dirs()
         record = register(args.tool, workspace, run_id, args.backend, args.action == "manage",
                           workspace_pinned=True, selected=selected)
@@ -1387,9 +1417,6 @@ def run_agent(args):
         env = runtime_env(record, workspace_source(run_id))
         print(f"Fen run {record['run_id']} · {args.tool} · {workspace}", file=sys.stderr, flush=True)
         print(f"Browser files: /artifacts (host: {STATE}/runs/{record['run_id']}/artifacts)", file=sys.stderr, flush=True)
-        compose("run", "--rm", "-d", "--no-deps", "--name", record["browser_container"],
-                "--label", "fen.run=" + record["run_id"], "browser", env=env, stdout=subprocess.DEVNULL)
-        wait_healthy(record["browser_container"])
         invocation = args.command
         if invocation and invocation[0] == "--":
             invocation = invocation[1:]
@@ -1593,14 +1620,14 @@ def main(argv=None):
         if args.name == "missive-token":
             path = STATE / "services/missive/credentials/token"
         atomic(path, value + "\n", uid=1000)
-        print("Credential saved. Use sudo fen up; new runs will receive this MCP.")
+        print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":
         for name in ("oauth-client.json", "token.json"):
             if name == "oauth-client.json" and not (args.directory / name).is_file():
                 continue
             value = json.loads((args.directory / name).read_text())
             atomic(STATE / "services/gmail/google" / name, value, uid=1000)
-        print("Google OAuth files imported. Use sudo fen up; new runs will receive Google tools.")
+        print(f"Google OAuth files imported. Use {ADMIN}fen up; new runs will receive Google tools.")
     return 0
 
 

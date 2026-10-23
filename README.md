@@ -8,7 +8,7 @@ fen run codex
 fen run claude
 ```
 
-Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser, and removes both containers on exit. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
+Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser, and removes both containers on exit. The browser runs only while the run holds `mcp:playwright`; `fen run -d mcp:playwright` starts no browser, and `fen patch` starts or removes it live. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
 
 Interactive runs start in a named **tmux** session, falling back to **screen**
 when tmux is unavailable. Disconnecting SSH or detaching leaves the agent and

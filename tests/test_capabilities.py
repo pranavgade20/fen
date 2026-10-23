@@ -161,7 +161,8 @@ module['main']()
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
                 patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': []}), \
                 patch.object(os, 'chown'), patch.object(fen, 'enabled_mcps', return_value=['playwright', 'gmail']), \
-                patch.object(fen, 'github_token', return_value='test-github-token'):
+                patch.object(fen, 'github_token', return_value='test-github-token'), \
+                patch.object(fen, 'Browser'):
             base = Path(tmp)
             record = fen.register('codex', '/project', RUN)
             config = base / 'runs' / RUN / 'config'
@@ -219,6 +220,26 @@ module['main']()
                     with self.assertRaisesRegex(ValueError, 'Manager has not been granted'):
                         fen.patch_agent(RUN, [('add', 'github')], manager['run_id'])
                 self.assertFalse((base / 'runs' / RUN / 'control.sock').exists())
+
+    def test_browser_runs_only_while_playwright_is_granted(self):
+        # macOS per-user temp paths exceed its 104-byte Unix socket path limit.
+        temp_root = '/tmp' if sys.platform == 'darwin' else None
+        with tempfile.TemporaryDirectory(dir=temp_root) as tmp, patch.object(fen, 'STATE', Path(tmp)), \
+                patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': []}), \
+                patch.object(os, 'chown'), patch.object(fen, 'enabled_mcps', return_value=['playwright']), \
+                patch.object(fen, 'Browser') as browser:
+            record = fen.register('codex', '/project', RUN, selected=[])
+            with fen.capability_server(record):
+                browser.assert_not_called()
+                fen.patch_agent(RUN, [('add', 'mcp:playwright')])
+                browser.assert_called_once()
+                fen.patch_agent(RUN, [('drop', 'mcp:openaiDeveloperDocs')])
+                browser.assert_called_once()  # unrelated patches keep the running browser
+                fen.patch_agent(RUN, [('drop', 'mcp:playwright')])
+                browser.return_value.close.assert_called_once()
+                fen.patch_agent(RUN, [('add', 'mcp:playwright')])
+                self.assertEqual(browser.call_count, 2)
+            self.assertEqual(browser.return_value.close.call_count, 2)  # the run's exit removes it too
 
     def test_old_runs_reject_patch_before_sending_commands(self):
         with patch.object(fen, 'active_run', return_value={'run_id': RUN}), \
