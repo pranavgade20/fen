@@ -1,0 +1,32 @@
+# Docker Desktop overlay, added by fen.py on macOS.
+#
+# Host Unix sockets cannot cross Docker Desktop's file sharing. Each run gets a
+# VM-local volume instead; helper containers serve the management socket (for
+# managers) and the revocable Docker relay (when granted) inside it.
+x-sockets: &sockets
+  environment:
+    DOCKER_HOST: unix:///run/fen-management/docker.sock
+  volumes:
+    - type: volume
+      source: sockets
+      target: /run/fen-management
+      read_only: true
+
+services:
+  codex: *sockets
+  claude: *sockets
+
+  vm:
+    profiles: [tools]
+    image: fen-vm:local
+    build: {context: ./scripts, dockerfile: ../images/vm.Dockerfile}
+
+networks:
+  # Desktop machines often have other projects' "mcp" networks; keep Fen's distinct.
+  mcp:
+    name: fen_mcp
+
+volumes:
+  sockets:
+    name: fen-sockets-${FEN_RUN_ID:-unregistered}
+    external: true

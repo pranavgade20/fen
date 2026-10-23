@@ -280,7 +280,8 @@ updating the source to install the dashboard and its collector permission.
 
 ## Install and update
 
-Use a dedicated **Debian 13** machine or VM with sudo access (root also works). Allow roughly 8 GB for images/builds and 6 GB RAM per busy agent/browser pair. The 64-run address pool is an upper bound, not a capacity recommendation.
+Use a dedicated **Debian 13** machine or VM with sudo access (root also works),
+or a Mac with Docker Desktop (see [macOS](#macos)). Allow roughly 8 GB for images/builds and 6 GB RAM per busy agent/browser pair. The 64-run address pool is an upper bound, not a capacity recommendation.
 
 From your source directory on that host:
 
@@ -374,6 +375,50 @@ commands from your original SSH admin account.
 Terminal multiplexers run as the operator, with only the container controller
 using sudo. Fen uses a separate tmux server named `fen` and starts sessions
 without personal tmux/screen configuration.
+
+## macOS
+
+Fen also runs on a Mac with [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/)
+(tested with Docker Desktop 4.95 on Apple silicon). Start Docker Desktop, then
+from your checkout:
+
+```sh
+./install.sh
+```
+
+The commands are the same, with these differences:
+
+* **No sudo.** Fen runs entirely as your macOS user, who already controls
+  Docker Desktop. Run `fen up`, `fen gc`, `fen secret ...` etc. without `sudo`;
+  Fen refuses to run as root on macOS.
+* **Paths.** The installed runtime is `~/.fen/app`, private state is
+  `~/.fen/state`, and the launcher is `~/.local/bin/fen` (add it to `PATH`).
+  Login directories are in your home directory as on Linux.
+* **Dependencies.** The installer checks for Docker Desktop and Compose, and
+  uses Homebrew to install tmux (and OpenSSL or Git if missing). macOS's bundled
+  screen 4.00 is too old, so resumable sessions require tmux.
+* **Firewall.** Containers run inside Docker Desktop's Linux VM, so Fen loads
+  the same nftables rules into that VM via a privileged helper container
+  (`fen-vm:local`). The VM forgets them when Docker Desktop restarts; `fen up`
+  and every `fen run` reload them. Run `fen up` after restarting Docker Desktop.
+  The VM kernel lacks bridge connection tracking, so the bridge table admits
+  gateway/service replies by source address and port instead of by connection
+  state. Agents and browsers cannot spoof those addresses without `NET_RAW`.
+* **Sockets.** Host Unix sockets cannot cross Docker Desktop's file sharing.
+  Each run gets a VM-local volume at `/run/fen-management`. Small relay
+  containers serve the management socket (managers only), forwarding to a
+  loopback TCP port on the Mac authenticated with a per-run token, and the
+  revocable Docker socket (`--add docker`, exposed through `DOCKER_HOST`).
+  `--add docker` controls Docker Desktop's daemon.
+* **Workspace pinning is weaker.** macOS has no `openat2` or bind mounts.
+  Fen opens each path component without following symlinks, records the
+  directory's identity, and rechecks it immediately before Docker mounts the
+  path. Something that replaces the directory within that brief window could
+  still redirect the mount elsewhere in Docker Desktop's shared folders.
+* **Network name.** Fen's internal network is named `fen_mcp` to avoid
+  colliding with other projects' `mcp` networks.
+* There is no boot service; Docker Desktop restarts the gateway itself.
+  Other runtimes (OrbStack, Colima) are untested.
 
 ## Network boundary
 
@@ -480,7 +525,15 @@ sudo docker run --rm --network none --entrypoint python \
   -e GATEWAY_TESTING=1 -v /opt/fen:/src:ro -w /src \
   fen-gateway:local -m unittest discover -s tests -v
 sudo python3 /opt/fen/tests/integration.py
+
+# On macOS (integration.py is Linux-only):
+docker run --rm --network none --entrypoint python3 -e GATEWAY_TESTING=1 \
+  -v "$PWD":/src:ro -w /src fen-gateway:local -B -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -p test_macos.py -v
 ```
+
+The gateway tests import mitmproxy, so run them in the gateway image rather
+than installing mitmproxy on the host.
 
 The controller and session tests need only Python; live session tests use tmux
 and screen when installed. They simulate a lost terminal connection, send

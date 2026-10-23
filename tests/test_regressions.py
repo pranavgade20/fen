@@ -14,6 +14,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+# These exercise the root controller on a Linux host: /proc, openat2, mounts, sudo.
+LINUX_ONLY = unittest.skipIf(sys.platform == "darwin", "Linux host controller behavior")
+
 spec = importlib.util.spec_from_file_location('fen', Path(__file__).parents[1] / 'scripts/fen.py')
 fen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fen)
@@ -59,6 +62,7 @@ finally:
                                      str(fen.ROOT / 'scripts/fen.py'), tmp], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    @LINUX_ONLY
     def test_bind_syscall_receives_open_inode_after_path_swap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -76,6 +80,7 @@ finally:
                     libc.return_value.mount.side_effect = mount
                     fen.bind_directory(fd, root / 'mount')
 
+    @LINUX_ONLY
     def test_claim_is_single_use_and_rejects_lost_mount(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
                 patch.object(fen.os, 'chown'):
@@ -94,6 +99,7 @@ finally:
                 fen.claim_workspace(RUN)
             self.assertEqual(json.loads((mount.parent / 'active.json').read_text())['launcher_pid'], os.getpid())
 
+    @LINUX_ONLY
     def test_worker_mounts_pin_without_resolving_display_path(self):
         args = argparse.Namespace(run_id=RUN, workspace_pin=RUN, workspace=None,
                                   action='run', tool='codex', backend='tmux', command=[])
@@ -115,6 +121,7 @@ finally:
         self.assertEqual(run.call_args.kwargs['env']['FEN_WORKSPACE'], str(fen.workspace_mount(RUN)))
         unregister.assert_called_once_with(record)
 
+    @LINUX_ONLY
     def test_pre_registration_failure_releases_claimed_workspace(self):
         args = argparse.Namespace(run_id=RUN, workspace_pin=RUN, workspace=None, action='run')
         with patch.object(fen, 'claim_workspace', return_value=Path('/project')), \

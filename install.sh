@@ -2,7 +2,7 @@
 # Install from this directory, or from an optional filesystem/Git source.
 set -eu
 FEN_SOURCE_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-if ! command -v python3 >/dev/null 2>&1; then
+if [ "$(uname -s)" != Darwin ] && ! command -v python3 >/dev/null 2>&1; then
     if [ "$(id -u)" != 0 ]; then
         exec sudo sh "$FEN_SOURCE_DIR/install.sh" "$@"
     fi

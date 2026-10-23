@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install Fen on a dedicated Debian host; remember the source for fen update."""
+"""Install Fen on a dedicated Debian host or a Mac; remember the source for fen update."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -14,7 +14,11 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-INSTALL_ROOT = Path("/opt/fen")
+# macOS installs per user and drives Docker Desktop without root.
+MACOS = sys.platform == "darwin"
+INSTALL_ROOT = Path.home() / ".fen/app" if MACOS else Path("/opt/fen")
+DEFAULT_STATE = str(Path.home() / ".fen/state") if MACOS else "/var/lib/fen"
+PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
             "node_modules", "dist", ".DS_Store"}
 PACKAGES = ["docker.io", "docker-compose", "nftables", "openssl", "ca-certificates",
@@ -41,7 +45,7 @@ def source_for(args, settings):
     if path.is_dir():
         path = path.resolve()
         if path.is_relative_to(INSTALL_ROOT):
-            raise ValueError("Choose a source outside the installed runtime at /opt/fen")
+            raise ValueError(f"Choose a source outside the installed runtime at {INSTALL_ROOT}")
         if args.ref or ((path / "HEAD").is_file() and (path / "objects").is_dir()):
             return dict(kind="git", url=str(path), ref=args.ref)
         return dict(kind="filesystem", path=str(path))
@@ -100,7 +104,7 @@ def fetch_source(source):
 def sync_source(source, settings):
     """Stage a complete snapshot before replacing installed source; keep host state."""
     protected = {"host.json", ".env", "state"}
-    state = Path(settings.get("state", "/var/lib/fen"))
+    state = Path(settings.get("state", DEFAULT_STATE))
     def ignore(directory, names):
         return ignored(directory, names) + [name for name in names if Path(directory) / name == state]
 
@@ -121,7 +125,8 @@ def sync_source(source, settings):
                 path = Path(directory) / name
                 path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
         INSTALL_ROOT.mkdir(mode=0o755, exist_ok=True)
-        os.chown(INSTALL_ROOT, 0, 0)
+        if not MACOS:
+            os.chown(INSTALL_ROOT, 0, 0)
         INSTALL_ROOT.chmod(0o755)
         # Remove obsolete source too, including the old deployment scripts.
         for path in INSTALL_ROOT.iterdir():
@@ -140,6 +145,11 @@ def operator_name(requested, settings):
         if requested and requested != settings["user"]:
             raise ValueError("Existing host settings differ; do not change the operator account")
         return settings["user"]
+    if MACOS:
+        current = pwd.getpwuid(os.getuid()).pw_name
+        if requested and requested != current:
+            raise ValueError("On macOS, the operator is the user running the installer")
+        return current
     if requested:
         return requested
     try:
@@ -151,7 +161,7 @@ def operator_name(requested, settings):
 def init_flags(args, settings, operator):
     flags = ["--user", operator]
     values = {}
-    for key, default in (("state", "/var/lib/fen"), ("prefix", "172.30.90"), ("egress_prefix", "172.30.91")):
+    for key, default in (("state", DEFAULT_STATE), ("prefix", "172.30.90"), ("egress_prefix", "172.30.91")):
         value = getattr(args, key)
         if key == "state" and value is not None:
             value = str(Path(value).expanduser().resolve())
@@ -182,20 +192,14 @@ def install(args):
         if not Path(source["path"]).is_dir():
             raise ValueError(f"Install source is unavailable: {source['path']}. Restore it or rerun ./install.sh from a new source.")
         validate_source(Path(source["path"]))
-    command("apt-get", "update", "-qq")
-    command("apt-get", "install", "-y", *PACKAGES,
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
-    try:
-        user = pwd.getpwnam(operator)
-    except KeyError:
-        command("useradd", "--create-home", "--uid", "1000", "--shell", "/bin/bash", operator)
-        user = pwd.getpwnam(operator)
-    if user.pw_uid != 1000:
-        raise ValueError("Choose the operator account with UID 1000")
+    if MACOS:
+        install_macos(source)
+    else:
+        install_debian(operator)
     print("Installing Fen from " + source.get("path", source.get("url", "")), flush=True)
     with fetch_source(source) as path:
         sync_source(path, settings | {"state": flags[flags.index("--state") + 1]})
-    controller = ["/usr/bin/python3", "-I", INSTALL_ROOT / "scripts/fen.py"]
+    controller = [PYTHON, "-I", INSTALL_ROOT / "scripts/fen.py"]
     command(*controller, "init", *flags)
     settings = read_settings()
     settings["source"] = source
@@ -209,11 +213,50 @@ def install(args):
             path.replace(INSTALL_ROOT / "host.json")
         finally:
             path.unlink(missing_ok=True)
-    command("systemctl", "enable", "--now", "docker")
+    if not MACOS:
+        command("systemctl", "enable", "--now", "docker")
     command(*controller, "build")
     command(*controller, "up")
+    if MACOS:
+        bin_dir = Path.home() / ".local/bin"
+        if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
+            print(f"Add {bin_dir} to your PATH, e.g. in ~/.zshrc: export PATH=\"$HOME/.local/bin:$PATH\"")
+        print("Ready. Run fen run codex from a project directory. Update with: fen update")
+        print("Docker Desktop must be running; after restarting it, run fen up.")
+        return
     command("systemctl", "start", "fen.service")
     print(f"Ready. Run fen run codex as {operator} from a project directory. Update with: fen update")
+
+
+def install_macos(source):
+    if shutil.which("docker") is None:
+        raise ValueError("Install Docker Desktop first: https://docs.docker.com/desktop/setup/install/mac-install/")
+    if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        raise ValueError("Docker Desktop is not running; start it and rerun the installer")
+    if subprocess.run(["docker", "compose", "version"], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode:
+        raise ValueError("Docker Compose v2 is unavailable; update Docker Desktop")
+    needed = ["openssl"] + (["git"] if source["kind"] == "git" else [])
+    missing = [name for name in needed if shutil.which(name) is None]
+    if shutil.which("tmux") is None:
+        missing.append("tmux")
+    if missing and shutil.which("brew"):
+        command("brew", "install", *missing)
+    elif missing:
+        raise ValueError("Install " + ", ".join(missing) + " (for example with Homebrew) and rerun the installer")
+
+
+def install_debian(operator):
+    command("apt-get", "update", "-qq")
+    command("apt-get", "install", "-y", *PACKAGES,
+            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+    try:
+        user = pwd.getpwnam(operator)
+    except KeyError:
+        command("useradd", "--create-home", "--uid", "1000", "--shell", "/bin/bash", operator)
+        user = pwd.getpwnam(operator)
+    if user.pw_uid != 1000:
+        raise ValueError("Choose the operator account with UID 1000")
 
 
 def main(argv=None):
@@ -221,7 +264,7 @@ def main(argv=None):
     parser.add_argument("source", nargs="?", help="Filesystem directory or Git URL (default: this checkout)")
     parser.add_argument("--ref", help="Git branch or tag to install and follow")
     parser.add_argument("--user", help="Operator account (default: existing UID 1000 account, otherwise agent)")
-    parser.add_argument("--state", help="Private runtime directory (default: /var/lib/fen)")
+    parser.add_argument("--state", help=f"Private runtime directory (default: {DEFAULT_STATE})")
     parser.add_argument("--prefix", help="Internal network prefix (default: 172.30.90)")
     parser.add_argument("--egress-prefix", help="Egress network prefix (default: 172.30.91)")
     parser.add_argument("--blocked-network", action="append", default=[], help="Additional host/hypervisor IPv4 CIDR")
@@ -231,7 +274,9 @@ def main(argv=None):
         parser.error("An update uses the recorded source; rerun install.sh to change it")
     if args.ref and args.source is None:
         parser.error("--ref requires a Git source")
-    if os.geteuid() != 0:
+    if MACOS and os.geteuid() == 0:
+        raise ValueError("On macOS, run the installer as your own user, without sudo")
+    if os.geteuid() != 0 and not MACOS:
         os.execvp("sudo", ["sudo", "/usr/bin/python3", "-I", str(Path(__file__).resolve()),
                            *(sys.argv[1:] if argv is None else argv)])
     os.umask(0o077)

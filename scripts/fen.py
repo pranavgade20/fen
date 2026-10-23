@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 import errno
 import fcntl
+import hmac
 import ipaddress
 import json
 import os
@@ -29,12 +30,21 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / "host.json"
-STATE = Path("/var/lib/fen")
+# On macOS, Fen runs as the logged-in user against Docker Desktop. There is no
+# root controller: the user already controls Docker Desktop's VM.
+MACOS = sys.platform == "darwin"
+STATE = Path.home() / ".fen/state" if MACOS else Path("/var/lib/fen")
+PYTHON = sys.executable if MACOS else "/usr/bin/python3"
+OPERATOR_UID = os.getuid() if MACOS else 1000
 CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
 MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive")
+# On macOS this is Docker Desktop's socket inside its VM, not a host path.
 DOCKER_SOCKET = Path("/var/run/docker.sock")
+CA_BUNDLE = Path("/etc/ssl/cert.pem" if MACOS else "/etc/ssl/certs/ca-certificates.crt")
+# Apple's screen 4.00 predates the -Q query used to synchronize hardcopy/paste.
+BACKENDS = ("tmux",) if MACOS else ("tmux", "screen")
 MCP_CONFIG = runpy.run_path(str(ROOT / 'scripts/mcp_config.py'))
 
 
@@ -103,7 +113,34 @@ def new_run_id():
 
 
 def controller_args(args):
-    return ["/usr/bin/python3", "-I", str(ROOT / "scripts/fen.py"), *map(str, args)]
+    return [PYTHON, "-I", str(ROOT / "scripts/fen.py"), *map(str, args)]
+
+
+def chown(path, uid):
+    # Docker Desktop presents shared files as owned by the container user, so
+    # macOS files stay owned by the operator, who is the only Fen account.
+    if not MACOS:
+        os.chown(path, uid, uid)
+
+
+def process_start(pid):
+    """Return a token identifying this process instance, or None if it is gone."""
+    if MACOS:
+        result = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+                                capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        fields = result.stdout.split(None, 1)
+        return fields[1].strip() if len(fields) == 2 and not fields[0].startswith("Z") else None
+    try:
+        fields = Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return None
+    return None if fields[0] == "Z" else fields[19]
+
+
+def boot_id():
+    if MACOS:
+        return command("sysctl", "-n", "kern.bootsessionuuid", capture_output=True, text=True).stdout.strip()
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 def session_env():
@@ -118,15 +155,16 @@ def tmux_args(*args):
 
 
 def start_session(args):
-    backend = next((name for name in ("tmux", "screen") if shutil.which(name)), None)
+    backend = next((name for name in BACKENDS if shutil.which(name)), None)
     if backend is None:
-        raise ValueError("Install tmux or screen for resumable runs, or use fen run --foreground")
+        raise ValueError(("Install tmux (brew install tmux)" if MACOS else "Install tmux or screen")
+                         + " for resumable runs, or use fen run --foreground")
     run_id = getattr(args, "run_id", None) or new_run_id()
     name = "fen-" + run_id
     pin = getattr(args, "workspace_pin", None)
     workspace = Path("/") if pin else (args.workspace or Path.cwd()).resolve()
     workspace_args = ["--workspace-pin", pin] if pin else ["--workspace", workspace]
-    invocation = ["sudo", *controller_args([args.action, "--foreground",
+    invocation = [*([] if MACOS else ["sudo"]), *controller_args([args.action, "--foreground",
                                            "--run-id", run_id, "--backend", backend, *workspace_args,
                                            *capability_flags(getattr(args, "changes", None)),
                                            args.tool, *args.command])]
@@ -162,7 +200,7 @@ def list_sessions():
                 if name.startswith("fen-"):
                     sessions.append(dict(name=name, backend="tmux", target="=" + name,
                                          attached=attached != "0"))
-    if shutil.which("screen"):
+    if "screen" in BACKENDS and shutil.which("screen"):
         result = subprocess.run(["screen", "-ls"], capture_output=True, text=True, env=env)
         for line in result.stdout.splitlines():
             match = re.match(r"\s*(\d+\.(fen-[\w-]+))\s+.*\((Attached|Detached)\)\s*$", line)
@@ -213,8 +251,8 @@ def resume_session(name):
 
 
 def operator_command(*args, **kw):
-    return command("runuser", "-u", CFG["user"], "--", *args,
-                   env=session_env(), timeout=15, **kw)
+    prefix = [] if MACOS else ["runuser", "-u", CFG["user"], "--"]
+    return command(*prefix, *args, env=session_env(), timeout=15, **kw)
 
 
 def active_run(run_id):
@@ -294,7 +332,7 @@ def read_agent(run_id, lines=200):
                                       capture_output=True, text=True)
         else:
             with tempfile.TemporaryDirectory(prefix="fen-screen-") as tmp:
-                os.chown(tmp, 1000, 1000)
+                chown(tmp, 1000)
                 path = Path(tmp) / "output"
                 screen_command(name, "hardcopy", "-h", path)
                 # Read as the operator, too: never follow its paths as root.
@@ -331,8 +369,8 @@ def write_agent(run_id, text):
             with tempfile.TemporaryDirectory(prefix="fen-screen-") as tmp:
                 path = Path(tmp) / "input"
                 path.write_bytes(("\x1b[200~" + text + "\x1b[201~").encode())
-                os.chown(path, 1000, 1000)
-                os.chown(tmp, 1000, 1000)
+                chown(path, 1000)
+                chown(tmp, 1000)
                 screen_command(name, "readbuf", path)
                 screen_command(name, "paste", ".")
                 # The job may exit on submission, so do not query afterwards.
@@ -341,11 +379,10 @@ def write_agent(run_id, text):
 
 def launcher_alive(record):
     try:
-        fields = Path("/proc", str(record["launcher_pid"]), "stat").read_text().rsplit(")", 1)[1].split()
-        return (fields[0] != "Z" and record["boot_id"] ==
-                Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-                and fields[19] == record.get("launcher_start"))
-    except (FileNotFoundError, KeyError):
+        start = process_start(record["launcher_pid"])
+        return (start is not None and record["boot_id"] == boot_id()
+                and start == record.get("launcher_start"))
+    except KeyError:
         return False
 
 
@@ -393,10 +430,18 @@ def management_request(manager, request):
 
 
 @contextmanager
-def request_server(path, dispatch, uid=0):
+def request_server(path, dispatch, uid=0, token=None):
+    """Serve JSON requests on a Unix socket, or with a token on loopback TCP.
+
+    The TCP form yields its port. It exists for macOS, where a relay inside
+    Docker Desktop's VM forwards a container's socket to the host controller.
+    """
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.connection.settimeout(30)
+            if token is not None and not hmac.compare_digest(
+                    self.rfile.readline(256).rstrip(b"\n"), token.encode()):
+                return
             try:
                 data = self.rfile.readline(MAX_INPUT * 2 + 1)
                 if len(data) > MAX_INPUT * 2 or not data.endswith(b"\n"):
@@ -411,17 +456,60 @@ def request_server(path, dispatch, uid=0):
                 pass
 
     # Serial requests bound resource usage and avoid concurrent input writes.
-    with socketserver.UnixStreamServer(str(path), Handler) as server:
-        os.chown(path, uid, uid)
+    if token is not None:
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+    else:
+        server = socketserver.UnixStreamServer(str(path), Handler)
+        chown(path, uid)
         path.chmod(0o600)
+    with server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield
+            yield server.server_address[1] if token is not None else None
         finally:
             server.shutdown()
             thread.join(timeout=35)
-            path.unlink(missing_ok=True)
+            if token is None:
+                path.unlink(missing_ok=True)
+
+
+class VMRelay:
+    """A socket relay inside Docker Desktop's VM, reachable by one run (macOS).
+
+    It serves NAME in the run's socket volume, mounted at /run/fen-management
+    in the agent. Removing the container closes every relayed connection.
+    """
+
+    def __init__(self, run_id, kind, name, upstream, network="none", mounts=(), token=None):
+        self.container = "fen-" + kind + "-" + run_id
+        command("docker", "run", "-d", "--rm", "--name", self.container, "--label", "fen.run=" + run_id,
+                "--network", network, "--read-only", "--cap-drop", "ALL", "--cap-add", "CHOWN",
+                "--security-opt", "no-new-privileges:true", "--pids-limit", "64", "--memory", "128m",
+                *(["--env", "FEN_RELAY_TOKEN"] if token else []),
+                *(arg for mount in mounts for arg in ("--volume", mount)),
+                "--volume", socket_volume(run_id) + ":/sockets", "fen-vm:local",
+                "python3", "/app/socket_relay.py", "/sockets/" + name, upstream,
+                # The token stays out of the process list; docker reads it from its environment.
+                env={**os.environ, "FEN_RELAY_TOKEN": token or ""}, stdout=subprocess.DEVNULL)
+        end = time.monotonic() + 30
+        while True:
+            logs = subprocess.run(["docker", "logs", self.container], capture_output=True, text=True)
+            if "ready" in logs.stdout:
+                return
+            container = inspect(self.container)
+            if time.monotonic() > end or not container or not container["State"]["Running"]:
+                self.close()
+                raise RuntimeError("Relay did not start: " + self.container + " " + logs.stderr.strip())
+            time.sleep(0.1)
+
+    def close(self):
+        subprocess.run(["docker", "rm", "-f", self.container],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def socket_volume(run_id):
+    return "fen-sockets-" + run_id
 
 
 @contextmanager
@@ -429,8 +517,19 @@ def management_server(record):
     if not record.get("manager"):
         yield
         return
+    dispatch = lambda request: management_request(record, request)
+    if MACOS:
+        token = secrets.token_hex(32)
+        with request_server(None, dispatch, token=token) as port:
+            relay = VMRelay(record["run_id"], "manage", "fen.sock", f"tcp:host.docker.internal:{port}",
+                            network="bridge", token=token)
+            try:
+                yield
+            finally:
+                relay.close()
+        return
     path = STATE / "runs" / record["run_id"] / "management" / "fen.sock"
-    with request_server(path, lambda request: management_request(record, request), uid=1000):
+    with request_server(path, dispatch, uid=1000):
         yield
 
 
@@ -446,7 +545,11 @@ def github_token():
 
 
 def prepare_capabilities(selected):
-    if "docker" in selected:
+    if "docker" in selected and MACOS:
+        if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=30).returncode != 0:
+            raise ValueError("Docker Desktop is unavailable")
+    elif "docker" in selected:
         if not DOCKER_SOCKET.exists() or not stat.S_ISSOCK(DOCKER_SOCKET.stat().st_mode):
             raise ValueError("Docker socket is unavailable: " + str(DOCKER_SOCKET))
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
@@ -503,10 +606,17 @@ def write_client_config(record):
     atomic(directory / "mcp.toml", "\n".join(toml) + "\n", 0o644)
 
 
+def docker_relay(record):
+    if MACOS:
+        return VMRelay(record["run_id"], "docker", "docker.sock", "unix:" + str(DOCKER_SOCKET),
+                       mounts=[f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"])
+    Relay = runpy.run_path(str(ROOT / "scripts/socket_relay.py"))["Relay"]
+    return Relay(STATE / "runs" / record["run_id"] / "config/docker.sock", DOCKER_SOCKET)
+
+
 @contextmanager
 def capability_server(record, token=None):
     directory = STATE / "runs" / record["run_id"]
-    Relay = runpy.run_path(str(ROOT / "scripts/socket_relay.py"))["Relay"]
     relay = None
 
     def apply(selected, credential):
@@ -515,7 +625,7 @@ def capability_server(record, token=None):
         created = None
         try:
             if "docker" in selected and relay is None:
-                created = Relay(directory / "config/docker.sock", DOCKER_SOCKET)
+                created = docker_relay(record)
             with locked():
                 registry = load(STATE / "registry.json", {})
                 current = registry.get(record["run_id"])
@@ -619,7 +729,7 @@ def atomic(path, content, mode=0o600, uid=0):
     try:
         with tmp.open("x") as out:
             os.chmod(tmp, mode)
-            os.chown(tmp, uid, uid)
+            chown(tmp, uid)
             out.write(text)
             out.flush()
             os.fsync(out.fileno())
@@ -647,8 +757,9 @@ def load(path, default=None):
 
 
 def compose_args(*args):
+    overlay = ["-f", str(ROOT / "compose.macos.yaml")] if MACOS else []
     return ["docker", "compose", "--project-directory", str(ROOT), "-p", "fen",
-            "--env-file", str(ROOT / ".env"), "-f", str(ROOT / "compose.yaml"), *map(str, args)]
+            "--env-file", str(ROOT / ".env"), "-f", str(ROOT / "compose.yaml"), *overlay, *map(str, args)]
 
 
 def compose(*args, **kw):
@@ -719,6 +830,15 @@ def firewall_text():
                "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16",
                "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"]
     blocked += CFG["blocked_networks"]
+    if MACOS:
+        # Docker Desktop's kernel has no bridge connection tracking. Admit
+        # replies statelessly: agents and browsers lack NET_RAW and cannot
+        # spoof the trusted gateway and service source addresses.
+        replies = f"""ip saddr {prefix}.2 tcp sport {{ 8080,8081 }} accept
+  ip saddr {{ {prefix}.3,{prefix}.4 }} ip daddr {prefix}.2 tcp sport 8443 accept
+  ip saddr {prefix}.128-{prefix}.191 ip daddr {prefix}.2 tcp sport 8931 accept"""
+    else:
+        replies = "ct state established,related accept"
     return f"""add table inet fen
 delete table inet fen
 table inet fen {{
@@ -742,7 +862,7 @@ delete table bridge fen
 table bridge fen {{
  chain isolated {{
   ether type arp accept
-  ct state established,related accept
+  {replies}
   ip daddr {prefix}.2 tcp dport {{ 8080,8081 }} accept
   ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4 }} tcp dport 8443 accept
   ip saddr {prefix}.2 ip daddr {prefix}.128-{prefix}.191 tcp dport 8931 accept
@@ -755,8 +875,20 @@ table bridge fen {{
 """
 
 
+def vm_nft(*args, **kw):
+    # Docker Desktop's Linux VM owns the container bridges; edit its ruleset.
+    return command("docker", "run", "--rm", "-i", "--privileged", "--network", "host",
+                   "fen-vm:local", "nft", *args, **kw)
+
+
 def install_firewall():
     atomic(STATE / "firewall.nft", firewall_text())
+    if MACOS:
+        # The VM ruleset does not survive Docker Desktop restarts, so up and
+        # every run reload it. Loading replaces only Fen's own tables.
+        vm_nft("-c", "-f", "-", input=firewall_text().encode(), stdout=subprocess.DEVNULL)
+        vm_nft("-f", "-", input=firewall_text().encode(), stdout=subprocess.DEVNULL)
+        return
     command("nft", "-c", "-f", STATE / "firewall.nft")
     atomic("/etc/systemd/system/fen-firewall.service", f"""[Unit]
 Description=Fen container network isolation
@@ -785,7 +917,7 @@ def private_dir(relative, uid=0):
     if path.is_symlink():
         raise ValueError("Unexpected symlink: " + str(path))
     path.chmod(0o700 if uid == 0 else 0o750)
-    os.chown(path, uid, uid)
+    chown(path, uid)
     return path
 
 
@@ -800,13 +932,13 @@ def prepare_ca():
         atomic(ca / "mitmproxy-ca.pem",
                (ca / "key.pem").read_text() + (ca / "mitmproxy-ca-cert.pem").read_text(), uid=1000)
         for name in ("key.pem", "mitmproxy-ca-cert.pem"):
-            os.chown(ca / name, 1000, 1000)
+            chown(ca / name, 1000)
             (ca / name).chmod(0o600)
     # Agents receive public certificates only.
     (STATE / "trust").mkdir(exist_ok=True)
     (STATE / "trust").chmod(0o755)
     atomic(STATE / "trust/ca.pem", (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
-    atomic(STATE / "trust/bundle.pem", Path("/etc/ssl/certs/ca-certificates.crt").read_text() +
+    atomic(STATE / "trust/bundle.pem", CA_BUNDLE.read_text() +
            (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
     for name, num in (("gmail", 3), ("missive", 4)):
         tls = private_dir("services/" + name + "/tls", 1000)
@@ -823,14 +955,16 @@ def prepare_ca():
                     "-CAcreateserial", "-days", "365", "-extfile", tls / "extensions.cnf",
                     "-out", tls / "server.crt", **quiet)
             for file in ("server.key", "server.crt"):
-                os.chown(tls / file, 1000, 1000)
+                chown(tls / file, 1000)
                 (tls / file).chmod(0o600)
 
 
 def init(args):
     global CFG, STATE
     user = pwd.getpwnam(args.user)
-    if user.pw_uid != 1000:
+    if MACOS and user.pw_uid != os.getuid():
+        raise ValueError("On macOS, install Fen as the user who will run it")
+    if not MACOS and user.pw_uid != 1000:
         raise ValueError("This version expects the SSH/operator account to have UID 1000")
     for network in args.blocked_network:
         if ipaddress.ip_network(network).version != 4:
@@ -878,6 +1012,14 @@ def init(args):
     prepare_ca()
     with locked():
         render_registry()
+    if MACOS:
+        # Loading needs the fen-vm image, so fen up installs the rules.
+        atomic(STATE / "firewall.nft", firewall_text())
+        launcher = Path.home() / ".local/bin/fen"
+        atomic(launcher, f"""#!/bin/sh
+exec {shlex.quote(PYTHON)} -I {shlex.quote(str(ROOT / "scripts/fen.py"))} "$@"
+""", 0o755)
+        return
     install_firewall()
     atomic("/usr/local/bin/fen", f"""#!/bin/sh
 exec /usr/bin/python3 -I {shlex.quote(str(ROOT / "scripts/fen.py"))} "$@"
@@ -925,6 +1067,15 @@ def open_directory(root, relative=Path(".")):
     """Resolve beneath a pinned root in one kernel operation, then retain it."""
     if relative.is_absolute() or ".." in relative.parts:
         raise ValueError("Worker workspace escapes the manager's workspace")
+    if MACOS:
+        fd = walk_directory(root, relative)
+        try:
+            if os.fstat(fd).st_uid != OPERATOR_UID:
+                raise ValueError("The workspace must be owned by the SSH user")
+            yield fd
+        finally:
+            os.close(fd)
+        return
     # Debian's supported Linux ABIs use syscall 437 for openat2. Fail closed
     # on other architectures instead of falling back to pathname validation.
     if os.uname().machine not in ("x86_64", "aarch64", "armv7l", "ppc64le", "s390x", "riscv64", "i686"):
@@ -956,6 +1107,23 @@ def open_directory(root, relative=Path(".")):
         os.close(fd)
 
 
+def walk_directory(root, relative):
+    """Open each component without following symlinks (macOS has no openat2)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(root, flags)
+    try:
+        for part in relative.parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except OSError as error:
+        os.close(fd)
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError("Workspace must stay beneath its root without symlinks") from None
+        raise
+    return fd
+
+
 def workspace_mount(run_id):
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
         raise ValueError("Invalid workspace pin ID")
@@ -978,8 +1146,11 @@ def pin_workspace(fd, run_id, workspace):
         private_dir("workspaces")
         mount.parent.mkdir(mode=0o700)
         try:
-            mount.mkdir(mode=0o700)
-            bind_directory(fd, mount)
+            # macOS cannot bind an open directory. Record its identity instead;
+            # verify_workspace rechecks the path just before Docker mounts it.
+            if not MACOS:
+                mount.mkdir(mode=0o700)
+                bind_directory(fd, mount)
             info = os.fstat(fd)
             atomic(mount.parent / "pending.json", {"workspace": str(workspace), "created": time.time(),
                                                    "device": info.st_dev, "inode": info.st_ino})
@@ -992,8 +1163,8 @@ def release_workspace(run_id):
     mount = workspace_mount(run_id)
     if not mount.parent.exists():
         return
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.umount2(os.fsencode(mount), 0) != 0:
+    libc = None if MACOS else ctypes.CDLL(None, use_errno=True)
+    if libc and libc.umount2(os.fsencode(mount), 0) != 0:
         error = ctypes.get_errno()
         if error not in (errno.EINVAL, errno.ENOENT):
             raise OSError(error, os.strerror(error), str(mount))
@@ -1014,21 +1185,43 @@ def claim_workspace(run_id):
         data = load(pending)
         if data is None:
             raise ValueError("Workspace pin is unavailable or already claimed")
-        info = (directory / "root").stat()
-        if (info.st_dev, info.st_ino) != (data["device"], data["inode"]):
-            raise ValueError("Workspace pin was lost; start a new worker")
-        data.update(launcher_pid=os.getpid(),
-                    launcher_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
-                    boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        if MACOS:
+            verify_workspace(data)
+        else:
+            info = (directory / "root").stat()
+            if (info.st_dev, info.st_ino) != (data["device"], data["inode"]):
+                raise ValueError("Workspace pin was lost; start a new worker")
+        data.update(launcher_pid=os.getpid(), launcher_start=process_start(os.getpid()), boot_id=boot_id())
         atomic(directory / "active.json", data)
         pending.unlink()
         return Path(data["workspace"])
 
 
+def verify_workspace(data):
+    """macOS: the recorded path must still reach the pinned directory without symlinks."""
+    path = Path(data["workspace"])
+    try:
+        with open_directory(Path("/"), path.relative_to("/")) as fd:
+            info = os.fstat(fd)
+    except FileNotFoundError:
+        info = None
+    if info is None or (info.st_dev, info.st_ino) != (data["device"], data["inode"]):
+        raise ValueError("Workspace changed after it was selected; start a new run")
+
+
+def workspace_source(run_id):
+    """The host path Docker mounts at /workspace."""
+    if MACOS:
+        data = load(workspace_mount(run_id).parent / "active.json")
+        verify_workspace(data)
+        return Path(data["workspace"])
+    return workspace_mount(run_id)
+
+
 def gc_workspaces():
     with locked():
         registry = load(STATE / "registry.json", {})
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        boot = boot_id()
         for directory in (STATE / "workspaces").glob("*"):
             if directory.name in registry or not RUN_ID.fullmatch(directory.name):
                 continue
@@ -1036,19 +1229,16 @@ def gc_workspaces():
             if pending and time.time() - pending["created"] < 300:
                 continue
             active = load(directory / "active.json")
-            if active and active["boot_id"] == boot:
-                try:
-                    start = Path("/proc", str(active["launcher_pid"]), "stat").read_text().rsplit(")", 1)[1].split()[19]
-                    if start == active["launcher_start"]:
-                        continue
-                except FileNotFoundError:
-                    pass
+            if (active and active["boot_id"] == boot
+                    and process_start(active["launcher_pid"]) == active["launcher_start"]):
+                continue
             release_workspace(directory.name)
 
 
 def prepare_login_dirs():
     # All creation happens as the user, never follow user-controlled paths as root.
-    command("runuser", "-u", CFG["user"], "--", "python3", "-c", """
+    prefix = [PYTHON] if MACOS else ["runuser", "-u", CFG["user"], "--", "python3"]
+    command(*prefix, "-c", """
 import os, pathlib, stat, sys
 home=pathlib.Path(sys.argv[1])
 os.umask(0o077)
@@ -1086,9 +1276,9 @@ def register(tool, workspace, run_id=None, backend=None, manager=False, workspac
                       mcps=[name[4:] for name in selected if name.startswith("mcp:")],
                       capabilities=selected, live_capabilities=True, phase="starting",
                       started=time.time(), workspace=str(workspace), launcher_pid=os.getpid(),
-                      launcher_start=Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
+                      launcher_start=process_start(os.getpid()),
                       backend=backend, manager=manager, workspace_pinned=workspace_pinned,
-                      boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                      boot_id=boot_id(),
                       agent_container="fen-" + name, browser_container="fen-browser-" + name)
         directory = private_dir("runs/" + name)
         (directory / "config").mkdir(mode=0o755)
@@ -1129,6 +1319,12 @@ def unregister(record):
         subprocess.run(["docker", "rm", "-f", record[key]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if inspect(record[key]) is not None:
             raise RuntimeError("Container could not be removed; keeping its run registration")
+    if MACOS:
+        # Relays of a crashed launcher, then the volume holding their sockets.
+        subprocess.run(["docker", "rm", "-f", *("fen-" + kind + "-" + record["run_id"] for kind in ("docker", "manage"))],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["docker", "volume", "rm", "-f", socket_volume(record["run_id"])],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     with locked():
         if record.get("workspace_pinned"):
             release_workspace(record["run_id"])
@@ -1157,7 +1353,7 @@ def wait_healthy(name, timeout=90):
 
 def run_agent(args):
     uid = int(os.environ.get("SUDO_UID", "0"))
-    if uid not in (0, 1000):
+    if not MACOS and uid not in (0, 1000):
         raise ValueError("Run from the configured SSH account")
     selected = select_capabilities(getattr(args, "changes", None) or [])
     credential = prepare_capabilities(selected)
@@ -1166,22 +1362,29 @@ def run_agent(args):
         if args.workspace_pin != run_id or args.workspace is not None or args.action != "run":
             raise ValueError("Invalid pinned worker invocation")
     else:
-        workspace = validate_workspace(args.workspace or Path.cwd(), CFG["home"], 1000)
+        workspace = validate_workspace(args.workspace or Path.cwd(), CFG["home"], OPERATOR_UID)
         with open_directory(Path("/"), workspace.relative_to("/")) as fd:
             pin_workspace(fd, run_id, workspace)
     workspace = claim_workspace(run_id)
     record = None
     try:
-        # Refuse to run if the enforcing firewall was removed.
-        for family in ("inet", "bridge"):
-            command("nft", "list", "table", family, "fen", stdout=subprocess.DEVNULL)
+        if MACOS:
+            # Docker Desktop restarts discard the VM ruleset; reapply it.
+            install_firewall()
+        else:
+            # Refuse to run if the enforcing firewall was removed.
+            for family in ("inet", "bridge"):
+                command("nft", "list", "table", family, "fen", stdout=subprocess.DEVNULL)
         gateway_id = compose("ps", "-q", "gateway", capture_output=True, text=True).stdout.strip()
         if not gateway_id or inspect(gateway_id)["State"].get("Health", {}).get("Status") != "healthy":
             raise ValueError("Gateway is not healthy; run sudo fen up first")
         prepare_login_dirs()
         record = register(args.tool, workspace, run_id, args.backend, args.action == "manage",
                           workspace_pinned=True, selected=selected)
-        env = runtime_env(record, workspace_mount(run_id))
+        if MACOS:
+            command("docker", "volume", "create", "--label", "fen.run=" + run_id,
+                    socket_volume(run_id), stdout=subprocess.DEVNULL)
+        env = runtime_env(record, workspace_source(run_id))
         print(f"Fen run {record['run_id']} · {args.tool} · {workspace}", file=sys.stderr, flush=True)
         print(f"Browser files: /artifacts (host: {STATE}/runs/{record['run_id']}/artifacts)", file=sys.stderr, flush=True)
         compose("run", "--rm", "-d", "--no-deps", "--name", record["browser_container"],
@@ -1192,6 +1395,8 @@ def run_agent(args):
             invocation = invocation[1:]
         tty = [] if sys.stdin.isatty() and sys.stdout.isatty() else ["-T"]
         with capability_server(record, credential), management_server(record):
+            if MACOS:
+                workspace_source(run_id)  # Narrow the path recheck window before Docker mounts it.
             set_run_phase(record, "launching")
             try:
                 result = subprocess.run(compose_args("run", "--rm", "--no-deps", *tty,
@@ -1221,6 +1426,8 @@ def up():
 def main(argv=None):
     global CFG, STATE
     argv = sys.argv[1:] if argv is None else argv
+    if MACOS and os.geteuid() == 0:
+        raise ValueError("On macOS, run fen as your own user, without sudo")
     if argv and argv[0] == 'mcp':
         # Catalog edits need neither initialization nor privilege. With sudo,
         # write as its invoking user so files and commands stay user-owned.
@@ -1286,7 +1493,7 @@ def main(argv=None):
         args.action in ("run", "manage") and not args.foreground
         and (args.detach or (sys.stdin.isatty() and sys.stdout.isatty())))
     if session_action:
-        if os.geteuid() == 0:
+        if os.geteuid() == 0 and not MACOS:
             cfg = load(SETTINGS)
             if not cfg:
                 raise ValueError("Initialize this host with ./install.sh first")
@@ -1298,12 +1505,13 @@ def main(argv=None):
             return os.execvp("runuser", ["runuser", "-u", cfg["user"], "--", *controller_args(argv)])
         if dashboard_ui:
             dashboard = runpy.run_path(str(ROOT / "scripts/dashboard.py"))
-            return dashboard["run"](["sudo", "-n", *controller_args(["dashboard", "--stream"])])
+            return dashboard["run"]([*([] if MACOS else ["sudo", "-n"]),
+                                     *controller_args(["dashboard", "--stream"])])
         if args.action in ("run", "manage"):
             return start_session(args)
         if args.action == "resume":
             return resume_session(args.session)
-    if os.geteuid() != 0:
+    if os.geteuid() != 0 and not MACOS:
         return os.execvp("sudo", ["sudo", *controller_args(argv)])
     os.umask(0o077)
     if args.action == "init":
@@ -1317,7 +1525,7 @@ def main(argv=None):
         dashboard = runpy.run_path(str(ROOT / "scripts/dashboard.py"))
         dashboard["stream"](STATE, sys.stdout, sys.stdin)
     elif args.action == "update":
-        return command("/usr/bin/python3", "-I", ROOT / "scripts/install.py", "--update").returncode
+        return command(PYTHON, "-I", ROOT / "scripts/install.py", "--update").returncode
     elif args.action == "build":
         compose("--profile", "*", "build")
     elif args.action == "up":

@@ -31,7 +31,7 @@ class ControllerTests(unittest.TestCase):
 
     def test_workspace_rejects_home_and_login_dirs_but_accepts_projects(self):
         with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
+            home = Path(tmp).resolve() / "home"
             project = home / "project"
             login = home / ".codex-docker"
             project.mkdir(parents=True)

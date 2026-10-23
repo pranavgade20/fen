@@ -22,6 +22,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+# These exercise the root controller on a Linux host: /proc, openat2, mounts, sudo.
+LINUX_ONLY = unittest.skipIf(sys.platform == "darwin", "Linux host controller behavior")
+
 spec = importlib.util.spec_from_file_location("fen", Path(__file__).parents[1] / "scripts/fen.py")
 fen = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fen)
@@ -36,6 +39,7 @@ class SessionTests(unittest.TestCase):
         values = dict(action="run", tool="codex", workspace=Path("/tmp/a project"), command=[], detach=False)
         return argparse.Namespace(**(values | changes))
 
+    @LINUX_ONLY
     def test_tmux_prefers_first_backend_and_preserves_arguments(self):
         prompt = "quote ' \" $(touch /tmp/not-created) ;\nsecond line"
         with patch.object(fen.shutil, "which", return_value="/bin/tool"), \
@@ -49,6 +53,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("--foreground", child)
         self.assertIn(RUN, child)
 
+    @LINUX_ONLY
     def test_screen_fallback_and_detached_manager(self):
         with patch.object(fen.shutil, "which", side_effect=lambda name: name if name == "screen" else None), \
                 patch.object(fen.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run, \
@@ -59,12 +64,14 @@ class SessionTests(unittest.TestCase):
         self.assertIn("manage", argv)
         self.assertEqual(out.getvalue().strip(), RUN)
 
+    @LINUX_ONLY
     def test_missing_backend_fails_before_launching(self):
         with patch.object(fen.shutil, "which", return_value=None), patch.object(fen.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "Install tmux or screen"):
                 fen.start_session(self.args())
         run.assert_not_called()
 
+    @LINUX_ONLY
     def test_noninteractive_and_explicit_foreground_preserve_exit_status(self):
         for interactive, args in [(False, ["run", "codex", "exec", "hello"]),
                                   (True, ["run", "--foreground", "codex"])]:
@@ -77,6 +84,7 @@ class SessionTests(unittest.TestCase):
                 execute.assert_called_once_with("sudo", ["sudo", *fen.controller_args(args)])
                 start.assert_not_called()
 
+    @LINUX_ONLY
     def test_root_drops_to_operator_before_starting_a_multiplexer(self):
         with patch.object(fen.os, "geteuid", return_value=0), \
                 patch.object(fen, "load", return_value={"user": "operator"}), \
@@ -86,6 +94,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(execute.call_args.args[1][:4], ["runuser", "-u", "operator", "--"])
         start.assert_not_called()
 
+    @LINUX_ONLY
     def test_listing_both_backends_and_resuming_by_run_id(self):
         outputs = [
             subprocess.CompletedProcess([], 0, f"fen-{RUN}|1\npersonal|0\n"),
@@ -170,6 +179,7 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("--workspace", child)
         self.assertEqual(run.call_args.kwargs["cwd"], Path("/"))
 
+    @LINUX_ONLY
     def test_kill_never_signals_a_reused_pid(self):
         record = {"run_id": RUN, "launcher_pid": os.getpid(), "launcher_start": "not-this-process",
                   "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
@@ -179,6 +189,7 @@ class SessionTests(unittest.TestCase):
         kill.assert_not_called()
         unregister.assert_called_once_with(record)
 
+    @LINUX_ONLY
     def test_kill_requests_launcher_cleanup_and_waits_for_unregistration(self):
         record = {"run_id": RUN, "launcher_pid": os.getpid(),
                   "launcher_start": Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19],
@@ -238,6 +249,7 @@ class SessionTests(unittest.TestCase):
                 pass
         server.assert_not_called()
 
+    @LINUX_ONLY
     def test_socket_dispatches_requests_and_closes_on_manager_exit(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, "STATE", Path(tmp)), \
                 patch.object(fen.os, "chown"), patch.object(fen, "agent_list", return_value=[{"run_id": RUN}]):
@@ -281,8 +293,13 @@ class TerminalIntegrationTests(unittest.TestCase):
     def exercise(self, backend):
         if not shutil.which(backend):
             self.skipTest(backend + " is not installed")
+        import readline
+        if "libedit" in (readline.__doc__ or ""):
+            self.skipTest("the stand-in agent needs GNU readline for bracketed paste")
         self.children = []
-        with tempfile.TemporaryDirectory(prefix="fen-test-") as tmp, ExitStack() as stack:
+        # macOS per-user temp paths exceed its 104-byte Unix socket path limit.
+        temp_root = "/tmp" if sys.platform == "darwin" else None
+        with tempfile.TemporaryDirectory(prefix="fen-test-", dir=temp_root) as tmp, ExitStack() as stack:
             limits = resource.getrlimit(resource.RLIMIT_NOFILE)
             resource.setrlimit(resource.RLIMIT_NOFILE, (1024, limits[1]))
             stack.callback(resource.setrlimit, resource.RLIMIT_NOFILE, limits)
@@ -337,7 +354,7 @@ while True:
                 self.wait_for(lambda: (root / "ready").exists(), "terminal job did not start")
                 ready = json.loads((root / "ready").read_text())
                 self.assertTrue(ready["tty"])
-                self.assertEqual(ready["cwd"], str(root))
+                self.assertEqual(ready["cwd"], str(root.resolve()))  # macOS temp dirs are symlinked
                 self.wait_for(lambda: "READY" in fen.read_agent(RUN), "read missed initial output")
                 # Losing the controlling PTY simulates the SSH connection ending.
                 os.close(fd)
@@ -346,7 +363,9 @@ while True:
                               "session did not detach on hangup")
                 os.kill(ready["pid"], 0)
                 prompt = "literal '$HOME' ; $(echo nope)\nsecond line ✓"
-                with fen.management_server({**record, "manager": True}):
+                # Exercise the terminal through the direct Unix-socket transport;
+                # test_macos covers the Docker Desktop relay.
+                with patch.object(fen, "MACOS", False), fen.management_server({**record, "manager": True}):
                     response = client.request({"action": "write", "run_id": RUN, "text": prompt})
                     self.assertTrue(response["delivered"])
                     self.wait_for(lambda: (root / "received").exists(), "write did not submit")
@@ -376,6 +395,7 @@ while True:
     def test_tmux_disconnect_read_write_resume_exit(self):
         self.exercise("tmux")
 
+    @LINUX_ONLY
     def test_screen_disconnect_read_write_resume_exit(self):
         self.exercise("screen")
 

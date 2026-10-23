@@ -173,7 +173,9 @@ else:
                 self.assertEqual(path.read_bytes(), before)
 
     def test_custom_grants_are_opt_in_and_support_live_patch_and_rollback(self):
-        with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp) / 'state'), \
+        # macOS per-user temp paths exceed its 104-byte Unix socket path limit.
+        temp_root = '/tmp' if sys.platform == 'darwin' else None
+        with tempfile.TemporaryDirectory(dir=temp_root) as tmp, patch.object(fen, 'STATE', Path(tmp) / 'state'), \
                 patch.object(fen, 'CFG', {'home': tmp, 'prefix': '172.30.90', 'blocked_networks': []}), \
                 patch.object(fen.os, 'chown'), redirect_stdout(io.StringIO()):
             fen.STATE.mkdir()

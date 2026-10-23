@@ -12,6 +12,9 @@ import time
 import unittest
 from unittest.mock import patch
 
+# These exercise the root controller on a Linux host: /proc, openat2, mounts, sudo.
+LINUX_ONLY = unittest.skipIf(sys.platform == "darwin", "Linux host controller behavior")
+
 spec = importlib.util.spec_from_file_location('dashboard', Path(__file__).parents[1] / 'scripts/dashboard.py')
 dashboard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dashboard)
@@ -195,6 +198,7 @@ class InterfaceTests(unittest.TestCase):
                 fen.main(['dashboard'])
         execute.assert_not_called()
 
+    @LINUX_ONLY
     def test_frontend_stays_unprivileged_and_uses_exact_read_only_collector(self):
         with patch.object(fen.sys.stdin, 'isatty', return_value=True), \
                 patch.object(fen.sys.stdout, 'isatty', return_value=True), \

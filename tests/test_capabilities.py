@@ -23,6 +23,9 @@ ROOT = Path(__file__).parents[1]
 RUN = '20261022-120000-01234567'
 
 
+# These exercise the root controller on a Linux host: /proc, openat2, mounts, sudo.
+LINUX_ONLY = unittest.skipIf(sys.platform == "darwin", "Linux host controller behavior")
+
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, ROOT / path)
     result = importlib.util.module_from_spec(spec)
@@ -67,6 +70,7 @@ class CapabilityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Manager has not been granted'):
                 fen.select_capabilities([('add', 'github')], [], ['mcp:gmail'])
 
+    @LINUX_ONLY
     def test_run_short_flags_and_detached_handoff_preserve_order(self):
         with patch.object(fen.os, 'geteuid', return_value=1000), \
                 patch.object(fen, 'start_session', return_value=0) as start:
@@ -98,6 +102,7 @@ class CapabilityTests(unittest.TestCase):
                 client.main(['patch', '-a', 'docker', RUN])
         request.assert_not_called()
 
+    @LINUX_ONLY
     def test_missing_docker_socket_and_github_credentials_fail_clearly(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'DOCKER_SOCKET', Path(tmp) / 'absent'):
             with self.assertRaisesRegex(ValueError, 'Docker socket is unavailable'):
@@ -121,6 +126,7 @@ class CapabilityTests(unittest.TestCase):
                 self.assertEqual(os.environ['GH_TOKEN'], 'caller-token')
 
     @unittest.skipUnless(shutil.which('gh') and shutil.which('git'), 'requires Git and GitHub CLI')
+    @LINUX_ONLY
     def test_real_git_helper_observes_token_rotation_and_drop(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -150,6 +156,7 @@ module['main']()
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('password=', result.stdout)
 
+    @LINUX_ONLY
     def test_live_patch_updates_grants_configs_and_socket_without_restart(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
                 patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': []}), \
@@ -232,6 +239,8 @@ module['main']()
             def read_config(path, *args, **kwargs):
                 if str(path).startswith('/run/fen/'):
                     return read(config / path.name)
+                if str(path) == '/usr/local/share/fen-manager.txt':
+                    return read(ROOT / 'images/manager-instructions.txt')
                 return read(path, *args, **kwargs)
             with patch.object(Path, 'read_text', read_config), patch.dict(os.environ, {'FEN_AGENT': 'codex'}), \
                     patch.object(sys, 'argv', ['fen-entrypoint', 'mcp', 'list', '--json']), \

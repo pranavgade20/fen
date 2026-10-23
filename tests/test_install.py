@@ -7,10 +7,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+
+# These exercise the root controller on a Linux host: /proc, openat2, mounts, sudo.
+LINUX_ONLY = unittest.skipIf(sys.platform == "darwin", "Linux host controller behavior")
 
 def module(name, filename):
     spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "scripts" / filename)
@@ -27,7 +31,7 @@ class InstallTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()  # macOS temp dirs are behind a symlink
         self.source = self.base / "source with spaces"
         self.runtime = self.base / "runtime"
         self.source.mkdir()
@@ -157,6 +161,7 @@ class InstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "operator account"):
             installer.operator_name("other", settings)
 
+    @LINUX_ONLY
     def test_operator_defaults_to_uid_1000_or_agent(self):
         with patch.object(installer.pwd, "getpwuid", return_value=argparse.Namespace(pw_name="myuser")):
             self.assertEqual(installer.operator_name(None, {}), "myuser")
@@ -171,6 +176,7 @@ class InstallTests(unittest.TestCase):
                     installer.install(self.args(**change))
                 command.assert_not_called()
 
+    @LINUX_ONLY
     def test_update_uses_normal_admin_sudo_and_propagates_failure(self):
         with patch.object(fen.os, "geteuid", return_value=1000), \
                 patch.object(fen.os, "execvp", return_value=5) as execute:
