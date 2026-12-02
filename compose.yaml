@@ -14,6 +14,13 @@ x-proxy: &proxy
   CURL_CA_BUNDLE: /trust/bundle.pem
   GIT_SSL_CAINFO: /trust/bundle.pem
 
+# Describe the operator's terminal to agent TUIs (colour depth, terminal quirks).
+x-terminal: &terminal
+  TERM: ${FEN_TERM:-xterm-256color}
+  COLORTERM: ${COLORTERM:-}
+  TERM_PROGRAM: ${TERM_PROGRAM:-}
+  TERM_PROGRAM_VERSION: ${TERM_PROGRAM_VERSION:-}
+
 x-restricted: &restricted
   init: true
   user: "1000:1000"
@@ -138,14 +145,19 @@ services:
     build:
       context: ./images
       dockerfile: agent.Dockerfile
-      args: {AGENT: codex, CLI_VERSION: "0.162.1"}
+      args: {AGENT: codex, CLI_VERSION: "0.169.0"}
     networks:
       mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
     environment:
-      <<: *proxy
+      <<: [*proxy, *terminal]
       HOME: /home/codex
       FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
     volumes:
+      # Persistent home shared by every run (gh, git and tool config); the mounts below sit inside it.
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.fen-home
+        target: /home/codex
+        bind: {create_host_path: false}
       - type: bind
         source: ${FEN_HOME:-/home/agent}/.codex-docker
         target: /home/codex/.codex
@@ -161,7 +173,7 @@ services:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/management:/run/fen-management:ro
-      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/approval:/run/fen-approval:ro
     mem_limit: 4g
     cpus: 2
 
@@ -172,21 +184,31 @@ services:
     build:
       context: ./images
       dockerfile: agent.Dockerfile
-      args: {AGENT: claude, CLI_VERSION: "2.1.296"}
+      args: {AGENT: claude, CLI_VERSION: "2.1.325"}
     networks:
       mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
     environment:
-      <<: *proxy
+      <<: [*proxy, *terminal]
       HOME: /home/claude
       FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
     volumes:
+      # Persistent home shared by every run; see the codex service.
       - type: bind
-        source: ${FEN_HOME:-/home/agent}/.claude-docker.json
+        source: ${FEN_HOME:-/home/agent}/.fen-home
+        target: /home/claude
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_CLAUDE_JSON:-/home/agent/.claude-docker.json}
         target: /home/claude/.claude.json
         bind: {create_host_path: false}
       - type: bind
-        source: ${FEN_HOME:-/home/agent}/.claude-docker
+        source: ${FEN_CLAUDE_DIR:-/home/agent/.claude-docker}
         target: /home/claude/.claude
+        bind: {create_host_path: false}
+      # Shared login directory; an --account's ~/.claude links its entries here (scripts/fen.py prepare_account_dir).
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.claude-docker
+        target: /home/claude/.claude-shared
         bind: {create_host_path: false}
       - type: bind
         source: ${FEN_WORKSPACE:-.}
@@ -195,7 +217,7 @@ services:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
       - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/management:/run/fen-management:ro
-      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/approval:/run/fen-approval:ro
     mem_limit: 4g
     cpus: 2
 
@@ -209,12 +231,12 @@ services:
     environment:
       <<: *proxy
       HOME: /home/node
+      FEN_SHARED_BROWSER: ${FEN_SHARED_BROWSER:-}
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
       - /home/node:rw,nosuid,nodev,size=128m,uid=1000,gid=1000,mode=700
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
-      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/artifacts:/artifacts
     mem_limit: 2g
     cpus: 1
     shm_size: 512m

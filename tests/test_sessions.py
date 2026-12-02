@@ -35,6 +35,12 @@ RUN = "20261020-120000-01234567"
 
 
 class SessionTests(unittest.TestCase):
+    def setUp(self):
+        # Keep the operator's real Codex login config out of these tests.
+        patcher = patch.object(fen, "check_codex_config")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def args(self, **changes):
         values = dict(action="run", tool="codex", workspace=Path("/tmp/a project"), command=[], detach=False)
         return argparse.Namespace(**(values | changes))
@@ -46,7 +52,9 @@ class SessionTests(unittest.TestCase):
                 patch.object(fen.subprocess, "run") as run, patch.object(fen, "new_run_id", return_value=RUN):
             fen.start_session(self.args(command=["exec", prompt, ";"]))
         argv = run.call_args.args[0]
-        self.assertEqual(argv[:6], ["tmux", "-L", "fen", "-f", "/dev/null", "new-session"])
+        self.assertEqual(argv[:10], ["tmux", "-L", "fen", "-f", "/dev/null",
+                                     "set-option", "-g", "mouse", "off", ";"])
+        self.assertEqual(argv[10], "new-session")
         child = shlex.split(argv[-1])
         self.assertEqual(child[:2], ["exec", "sudo"])
         self.assertEqual(child[-4:], ["codex", "exec", prompt, ";"])

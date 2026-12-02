@@ -58,7 +58,7 @@ Shared MCP services may finish operations that were dispatched before a run was 
 
 `fen ls`, `fen read RUN_ID`, `fen write RUN_ID`, `fen patch`, and `fen kill RUN_ID` operate
 on the host's registered runs. `kill` stops the launcher before removing the
-agent and browser, while preserving artifacts. `stop` remains available for
+agent and browser, while preserving saved MCP results. `stop` remains available for
 existing administrative scripts.
 
 `fen manage codex|claude` grants read/write access to all Fen runs for the
@@ -166,3 +166,31 @@ New calls receive payload capture after the gateway update. Existing audit
 records cannot recover old prompts/output. Retention of daily JSONL files and
 per-call JSON files is an operator decision. Terminal control characters in
 captured content are displayed as text, never executed.
+
+## Permission approver
+
+`fen run --auto --approver PATH claude` starts Claude in auto permission mode with a PermissionRequest hook
+(`images/permission.py`, registered by `images/auto-settings.json`). The hook connects to a per-run socket mounted at
+`/run/fen-approval/fen.sock`; the host side lives in the run's launcher (`approval_server`), outside every container
+mount. Runs without an approver get an empty directory, and the hook prints nothing.
+
+For each prompt the launcher opens `PATH`, which must be a Unix socket owned by the operator or root, writes one JSON line
+and reads one JSON line:
+
+```json
+{"type": "permission_request", "run_id": "20261020-120000-example", "account": "alice", "workspace": "/home/agent/w",
+ "tool_name": "Bash", "tool_input": {"command": "rm -rf build"}, "cwd": "/workspace", "session_id": "...", "permission_mode": "auto"}
+```
+
+```json
+{"behavior": "allow", "updatedInput": {"command": "rm -rf build/cache"}}
+{"behavior": "deny", "message": "Ask in the thread first", "interrupt": false}
+```
+
+Only `tool_name`, `tool_input`, `mcp_server`, `session_id`, `cwd` and `permission_mode` leave the container; Claude's
+`permission_suggestions` do not. Answers may carry only `behavior`, `message` and `interrupt` (deny) or `updatedInput`
+(allow); permission updates such as rule or mode changes are never applied, so an approver can't switch a run to bypass
+mode. Requests are answered concurrently and may wait up to an hour (the hook's timeout). If the approver is missing,
+times out or answers invalid JSON, the request is denied and Claude sees why. Claude's deny rules still apply to an
+allowed request.
+

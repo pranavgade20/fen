@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import uuid
 from urllib.parse import urlsplit
 
@@ -41,6 +42,9 @@ CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
 MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive")
+# Host settings changeable with fen config; they apply to runs started afterwards.
+OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
+SHARED_BROWSER = "fen-browser-shared"
 # On macOS this is Docker Desktop's socket inside its VM, not a host path.
 DOCKER_SOCKET = Path("/var/run/docker.sock")
 CA_BUNDLE = Path("/etc/ssl/cert.pem" if MACOS else "/etc/ssl/certs/ca-certificates.crt")
@@ -61,6 +65,22 @@ def custom_mcps():
             raise ValueError('Cannot read MCP catalog; check ~/.fen/mcp.json and its permissions') from None
         return json.loads(result.stdout)
     return MCP_CONFIG['read'](path)
+
+
+def check_codex_config(home):
+    # Codex merges Fen's MCP overrides into the shared login config and refuses
+    # a command-based server that also carries a remote transport key there.
+    try:
+        servers = tomllib.loads((Path(home) / ".codex-docker/config.toml").read_text()).get("mcp_servers", {})
+    except (OSError, tomllib.TOMLDecodeError):
+        return
+    names = set(MCP_NAMES) | set(custom_mcps())
+    clashes = [f"[mcp_servers.{name}] {key}" for name, entry in servers.items() if name in names
+               for key in ("url", "bearer_token_env_var", "http_headers", "env_http_headers", "auth")
+               if isinstance(entry, dict) and key in entry]
+    if clashes:
+        raise ValueError(f"Remove these keys from {home}/.codex-docker/config.toml; Fen provides "
+                         "these MCPs itself and Codex will not start with both:\n  " + "\n  ".join(clashes))
 
 
 class CapabilityChange(argparse.Action):
@@ -155,11 +175,19 @@ def tmux_args(*args):
     return ["tmux", "-L", "fen", "-f", "/dev/null", *args]
 
 
+def tmux_attach_args(*args):
+    # Leave the mouse to the local terminal (tmux 3.6+ captures it by default)
+    # so selection and copying behave as they do outside Fen.
+    return tmux_args("set-option", "-g", "mouse", "off", ";", *args)
+
+
 def start_session(args):
     backend = next((name for name in BACKENDS if shutil.which(name)), None)
     if backend is None:
         raise ValueError(("Install tmux (brew install tmux)" if MACOS else "Install tmux or screen")
                          + " for resumable runs, or use fen run --foreground")
+    if args.tool == "codex":
+        check_codex_config(Path.home())
     run_id = getattr(args, "run_id", None) or new_run_id()
     name = "fen-" + run_id
     pin = getattr(args, "workspace_pin", None)
@@ -168,6 +196,9 @@ def start_session(args):
     invocation = [*([] if MACOS else ["sudo"]), *controller_args([args.action, "--foreground",
                                            "--run-id", run_id, "--backend", backend, *workspace_args,
                                            *capability_flags(getattr(args, "changes", None)),
+                                           *(["--account", args.account] if getattr(args, "account", None) else []),
+                                           *(["--auto"] if getattr(args, "auto", False) else []),
+                                           *(["--approver", str(args.approver)] if getattr(args, "approver", None) else []),
                                            args.tool, *args.command])]
     print(f"Fen run {run_id} ({backend}). Resume with: fen resume {run_id}",
           file=sys.stderr, flush=True)
@@ -177,7 +208,7 @@ def start_session(args):
     if backend == "tmux":
         # A single shell command protects literal arguments (including tmux's
         # own semicolon separator); exec keeps the controller as the pane job.
-        invocation = tmux_args("new-session", *(["-d"] if args.detach else []),
+        invocation = tmux_attach_args("new-session", *(["-d"] if args.detach else []),
                                "-s", name, "-c", str(workspace),
                                "exec " + shlex.join(invocation))
     else:
@@ -191,9 +222,11 @@ def start_session(args):
 def list_sessions():
     sessions = []
     env = {**session_env(), "LC_ALL": "C"}
+    # Multiplexer servers are per user; root asks the operator's.
+    prefix = ["runuser", "-u", CFG["user"], "--"] if os.geteuid() == 0 and not MACOS and CFG else []
     if shutil.which("tmux"):
-        result = subprocess.run(tmux_args("list-sessions", "-F",
-                                         "#{session_name}|#{session_attached}"),
+        result = subprocess.run([*prefix, *tmux_args("list-sessions", "-F",
+                                          "#{session_name}|#{session_attached}")],
                                 capture_output=True, text=True, env=env)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
@@ -202,7 +235,7 @@ def list_sessions():
                     sessions.append(dict(name=name, backend="tmux", target="=" + name,
                                          attached=attached != "0"))
     if "screen" in BACKENDS and shutil.which("screen"):
-        result = subprocess.run(["screen", "-ls"], capture_output=True, text=True, env=env)
+        result = subprocess.run([*prefix, "screen", "-ls"], capture_output=True, text=True, env=env)
         for line in result.stdout.splitlines():
             match = re.match(r"\s*(\d+\.(fen-[\w-]+))\s+.*\((Attached|Detached)\)\s*$", line)
             if match:
@@ -244,7 +277,7 @@ def resume_session(name):
         raise ValueError("Resume requires an interactive terminal (use ssh -t for remote commands)")
     session = sessions[0]
     if session["backend"] == "tmux":
-        invocation = tmux_args("attach-session", "-d", "-t", session["target"])
+        invocation = tmux_attach_args("attach-session", "-d", "-t", session["target"])
     else:
         invocation = ["screen", "-d", "-r", session["target"]]
     # Detach a stale SSH client before attaching here. The server owns the job.
@@ -266,6 +299,40 @@ def active_run(run_id):
     if record is None:
         raise ValueError("Unknown active run: " + run_id)
     return record
+
+
+def session_run(name):
+    """Resolve a session number from fen resume, or a run ID, to a run ID."""
+    if not re.fullmatch(r"[0-9]+", name):
+        return name
+    sessions = list_sessions()
+    if not 1 <= int(name) <= len(sessions):
+        raise ValueError("No session numbered " + name + "; use fen resume to list sessions")
+    return sessions[int(name) - 1]["name"].removeprefix("fen-")
+
+
+def browser_container(run_id):
+    record = active_run(run_id)
+    if "mcp:playwright" not in capabilities(record):
+        raise ValueError("This run has no browser; grant one with fen patch -a mcp:playwright " + record["run_id"])
+    return SHARED_BROWSER if record.get("shared_browser") else record["browser_container"]
+
+
+def view_browser(session, port):
+    # Resolve once: numbers shift as sessions end, but reconnects need this run.
+    run_id = session_run(session)
+    vnc = runpy.run_path(str(ROOT / "scripts/vnc.py"))
+    files = vnc["novnc"](browser_container(run_id))
+    server, url = vnc["server"](files, lambda: vnc["bridge_command"](browser_container(run_id)), port)
+    with server:
+        print(url, flush=True)
+        if MACOS:
+            subprocess.run(["open", url])
+        else:
+            print(f"From another machine: ssh -L {server.server_address[1]}:127.0.0.1:"
+                  f"{server.server_address[1]} this host, then open the URL there.", file=sys.stderr)
+        print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
+        server.serve_forever()
 
 
 def agent_list():
@@ -534,6 +601,87 @@ def management_server(record):
         yield
 
 
+APPROVAL_WAIT = 3600  # Seconds a permission request may wait for the approver; matches the hook timeout.
+DECISION_FIELDS = {"behavior", "message", "updatedInput", "interrupt"}
+
+
+def approver_decision(record, request):
+    """Forward one PermissionRequest hook input to the run's approver and return a validated decision.
+
+    Protocol: one JSON line each way on the approver's Unix socket. Fen adds the run identity; the approver
+    answers {"behavior": "allow"|"deny", "message"?, "updatedInput"?, "interrupt"?}. Permission updates
+    (rules, mode changes) are never passed back, so an approver can't switch a run to bypass mode.
+    """
+    if not isinstance(request, dict) or set(request) - {"tool_name", "tool_input", "mcp_server", "session_id", "cwd", "permission_mode"}:
+        raise ValueError("Unexpected permission request fields")
+    if not isinstance(request.get("tool_name"), str) or not isinstance(request.get("tool_input"), dict):
+        raise ValueError("Permission request needs tool_name and tool_input")
+    path = Path(record["approver"])
+    info = path.lstat()
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid not in (OPERATOR_UID, 0):
+        raise ValueError("Approver socket is missing or not owned by the operator")
+    message = {"type": "permission_request", "run_id": record["run_id"], "account": record.get("account"),
+               "workspace": record["workspace"], **request}
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(APPROVAL_WAIT)
+        connection.connect(str(path))
+        with connection.makefile("rwb") as stream:
+            stream.write(json.dumps(message).encode() + b"\n")
+            stream.flush()
+            data = stream.readline(MAX_INPUT * 2 + 1)
+    decision = json.loads(data)
+    if not isinstance(decision, dict) or set(decision) - DECISION_FIELDS or decision.get("behavior") not in ("allow", "deny"):
+        raise ValueError("Invalid approver decision")
+    if decision["behavior"] == "allow":
+        decision.pop("message", None); decision.pop("interrupt", None)
+        if "updatedInput" in decision and not isinstance(decision["updatedInput"], dict):
+            raise ValueError("Invalid approver decision")
+    else:
+        decision.pop("updatedInput", None)
+        if not isinstance(decision.get("message", ""), str) or not isinstance(decision.get("interrupt", False), bool):
+            raise ValueError("Invalid approver decision")
+    return decision
+
+
+@contextmanager
+def approval_server(record):
+    # Per-run socket for the agent's PermissionRequest hook (images/permission.py). Unlike request_server it
+    # answers concurrently and waits as long as the approver does.
+    if not record.get("approver"):
+        yield
+        return
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(APPROVAL_WAIT + 30)
+            try:
+                data = self.rfile.readline(MAX_INPUT * 2 + 1)
+                if len(data) > MAX_INPUT * 2 or not data.endswith(b"\n"):
+                    raise ValueError("Request too large or incomplete")
+                response = {"ok": True, "result": approver_decision(record, json.loads(data))}
+            except (ValueError, OSError) as error:
+                # The hook turns this into a denial; Claude sees the reason.
+                response = {"ok": False, "error": "Approver unavailable: " + str(error)[:200]}
+            try:
+                self.wfile.write(json.dumps(response).encode() + b"\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    path = STATE / "runs" / record["run_id"] / "approval" / "fen.sock"
+    server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
+    server.daemon_threads = True
+    chown(path, 1000)
+    path.chmod(0o600)
+    with server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            path.unlink(missing_ok=True)
+
+
 def github_token():
     try:
         token = operator_command("gh", "auth", "token", "--hostname", "github.com",
@@ -575,7 +723,8 @@ def write_client_config(record):
     atomic(directory.parent / "custom-mcps.json", custom)
     local = {name: entry for name, entry in custom.items() if entry['type'] == 'stdio'}
     atomic(directory / "client.json", {"token": token, "mcps": record["mcps"], "servers": local,
-           "capabilities": capabilities(record), "manager": record.get("manager", False)}, 0o644)
+           "capabilities": capabilities(record), "manager": record.get("manager", False),
+           "auto": record.get("auto", False)}, 0o644)
     adapter = {"command": "python3", "args": ["/usr/local/lib/fen/mcp.py"]}
     servers = {"fen": adapter}
     if record.get('manager'):
@@ -587,9 +736,9 @@ def write_client_config(record):
             entry = {"command": "python3", "args": ["/usr/local/lib/fen/mcp_stdio.py", name]}
             codex = entry
         else:
-            url = "http://gateway:8081/mcp/" + name
-            entry = {"type": "http", "url": url, "headers": {"X-Agent-Key": token}}
-            codex = {"url": url, "env_http_headers": {"X-Agent-Key": "FEN_MCP_TOKEN"}}
+            # The bridge reaches the gateway route and saves large results to files.
+            entry = {"command": "python3", "args": ["/usr/local/lib/fen/mcp_http.py", name]}
+            codex = entry
         if enabled:
             servers[name] = entry
         toml_servers[name] = {**codex, 'enabled': enabled}
@@ -635,6 +784,64 @@ class Browser:
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def shared_browser_ip():
+    return CFG["prefix"] + ".5"
+
+
+def browser_ip(record):
+    return shared_browser_ip() if record.get("shared_browser") else record["browser_ip"]
+
+
+@contextmanager
+def shared_browser_users():
+    """Serialize starting and stopping the shared browser around its user list."""
+    with (STATE / ".shared-browser.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Runs that ended without releasing (crashed launchers) drop out here.
+        registry = load(STATE / "registry.json", {})
+        users = {run for run in load(STATE / "shared-browser.json", []) if run in registry}
+        yield users
+        atomic(STATE / "shared-browser.json", sorted(users))
+
+
+class SharedBrowser:
+    """The browser shared by share_browser runs; it stops with its last user."""
+
+    def __init__(self, record):
+        self.run_id = record["run_id"]
+        with shared_browser_users() as users:
+            container = inspect(SHARED_BROWSER)
+            if not (container and container["State"]["Running"]):
+                stop_shared_browser()
+                compose("run", "--rm", "-d", "--no-deps", "--name", SHARED_BROWSER,
+                        "--label", "fen.browser=shared", "browser",
+                        env=runtime_env(record, record["workspace"]) | {
+                            "FEN_RUN_ID": "shared-browser", "FEN_BROWSER_IP": shared_browser_ip(),
+                            "FEN_SHARED_BROWSER": "1"},
+                        stdout=subprocess.DEVNULL)
+            try:
+                wait_healthy(SHARED_BROWSER)
+            except BaseException:
+                if not users:
+                    stop_shared_browser()
+                raise
+            users.add(self.run_id)
+
+    def close(self):
+        release_shared_browser(self.run_id)
+
+
+def stop_shared_browser():
+    subprocess.run(["docker", "rm", "-f", SHARED_BROWSER], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def release_shared_browser(run_id):
+    with shared_browser_users() as users:
+        users.discard(run_id)
+        if not users:
+            stop_shared_browser()
+
+
 @contextmanager
 def capability_server(record, token=None):
     directory = STATE / "runs" / record["run_id"]
@@ -648,7 +855,7 @@ def capability_server(record, token=None):
             if "docker" in selected and relay is None:
                 created = docker_relay(record)
             if "mcp:playwright" in selected and browser is None:
-                started = Browser(record)
+                started = (SharedBrowser if record.get("shared_browser") else Browser)(record)
             with locked():
                 registry = load(STATE / "registry.json", {})
                 current = registry.get(record["run_id"])
@@ -801,8 +1008,33 @@ def runtime_env(record, workspace):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FEN_", "COMPOSE_", "DOCKER_"))}
     env.update(FEN_RUN_ID=record["run_id"], FEN_RUN_DIR=str(STATE / "runs" / record["run_id"]),
                FEN_HOME=CFG["home"], FEN_WORKSPACE=str(workspace),
-               FEN_AGENT_IP=record["agent_ip"], FEN_BROWSER_IP=record["browser_ip"])
+               FEN_AGENT_IP=record["agent_ip"], FEN_BROWSER_IP=record["browser_ip"],
+               FEN_TERM=agent_term(), **claude_login_env(record.get("account")))
     return env
+
+
+ACCOUNT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+# Credentials and account settings stay in the account's own directory; every other ~/.claude entry is a symlink to
+# the shared login directory, mounted at this path, so memory, transcripts, settings and skills are shared.
+SHARED_CLAUDE = "/home/claude/.claude-shared"
+
+
+def account_dir(account):
+    if not ACCOUNT.fullmatch(account or ""):
+        raise ValueError("Account names use letters, digits, '.', '_' or '-' (at most 64)")
+    return Path(CFG["home"]) / ".fen-accounts" / account
+
+
+def claude_login_env(account):
+    home = Path(CFG["home"])
+    base = account_dir(account) if account else home
+    return dict(FEN_CLAUDE_DIR=str(base / ".claude-docker"), FEN_CLAUDE_JSON=str(base / ".claude-docker.json"))
+
+
+def agent_term():
+    # Agent images only ship ncurses-base terminfo; Docker would otherwise use "xterm".
+    term = os.environ.get("TERM", "")
+    return term if re.fullmatch(r"(tmux|screen|xterm)(-256color)?|linux|dumb", term) else "xterm-256color"
 
 
 def enabled_mcps():
@@ -824,6 +1056,7 @@ def render_registry():
                        "domains": ["googleapis.com", "accounts.google.com"]},
         prefix + ".4": {"name": "missive", "role": "service", "domains": ["public.missiveapp.com"]},
     }
+    shared = False
     for record in load(STATE / "registry.json", {}).values():
         common = {k: record[k] for k in ("run_id", "tool")}
         common["name"] = record["run_id"]
@@ -835,9 +1068,16 @@ def render_registry():
                 routes[name] = {'host': url.hostname, 'port': url.port or (443 if url.scheme == 'https' else 80),
                                 'scheme': url.scheme, 'path': (url.path or '/') + ('?' + url.query if url.query else ''),
                                 'headers': entry.get('headers', {})}
-        clients[record["agent_ip"]] = {**common, "role": "agent", "browser_ip": record["browser_ip"],
+        clients[record["agent_ip"]] = {**common, "role": "agent", "browser_ip": browser_ip(record),
                                        "mcps": record["mcps"], "custom_mcps": routes}
-        clients[record["browser_ip"]] = {**common, "role": "browser"}
+        if record.get("shared_browser"):
+            shared = True
+        else:
+            clients[record["browser_ip"]] = {**common, "role": "browser"}
+    if shared:
+        # Its traffic belongs to no single run; fen block shared-browser stops it.
+        clients[shared_browser_ip()] = {"run_id": "shared-browser", "tool": "browser",
+                                        "name": "shared-browser", "role": "browser"}
     atomic(STATE / "config/gateway.json", {
         "clients": clients, "blocked_networks": CFG["blocked_networks"],
         "mcps": {
@@ -866,7 +1106,7 @@ def firewall_text():
         # spoof the trusted gateway and service source addresses.
         replies = f"""ip saddr {prefix}.2 tcp sport {{ 8080,8081 }} accept
   ip saddr {{ {prefix}.3,{prefix}.4 }} ip daddr {prefix}.2 tcp sport 8443 accept
-  ip saddr {prefix}.128-{prefix}.191 ip daddr {prefix}.2 tcp sport 8931 accept"""
+  ip saddr {{ {prefix}.5,{prefix}.128-{prefix}.191 }} ip daddr {prefix}.2 tcp sport 8931 accept"""
     else:
         replies = "ct state established,related accept"
     return f"""add table inet fen
@@ -895,7 +1135,7 @@ table bridge fen {{
   {replies}
   ip daddr {prefix}.2 tcp dport {{ 8080,8081 }} accept
   ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4 }} tcp dport 8443 accept
-  ip saddr {prefix}.2 ip daddr {prefix}.128-{prefix}.191 tcp dport 8931 accept
+  ip saddr {prefix}.2 ip daddr {{ {prefix}.5,{prefix}.128-{prefix}.191 }} tcp dport 8931 accept
   counter drop
  }}
  chain forward {{ type filter hook forward priority -200; policy accept;
@@ -1082,7 +1322,7 @@ WantedBy=multi-user.target
 def validate_workspace(path, home, uid):
     path, home = Path(path).resolve(strict=True), Path(home).resolve(strict=True)
     forbidden = [home, Path("/"), ROOT, STATE, home / ".ssh", home / '.fen',
-                 *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker"))]
+                 *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker", ".fen-accounts", ".fen-home"))]
     if path == home or home.is_relative_to(path):
         raise ValueError("Run inside a project directory, not your home or one of its parents")
     if any(path.is_relative_to(p) or p.is_relative_to(path) for p in forbidden[2:]):
@@ -1281,7 +1521,45 @@ if not p.exists():
     fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
     with os.fdopen(fd,'w') as f:f.write('{}\\n')
 if not stat.S_ISREG(p.lstat().st_mode):raise SystemExit('Login JSON must be a regular file')
+# Persistent home for every run, with mount points for the login mounts inside it.
+h=home/'.fen-home'
+h.mkdir(exist_ok=True,mode=0o700)
+if not stat.S_ISDIR(h.lstat().st_mode):raise SystemExit('Home mount cannot be a symlink')
+for name in ('.claude','.claude-shared','.codex','.npm'):
+    p=h/name
+    if not os.path.lexists(p):p.mkdir(mode=0o700)
+    if not stat.S_ISDIR(p.lstat().st_mode):raise SystemExit(f'.fen-home/{name} must be a directory')
+p=h/'.claude.json'
+if not os.path.lexists(p):os.close(os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
+if not stat.S_ISREG(p.lstat().st_mode):raise SystemExit('.fen-home/.claude.json must be a regular file')
 """, CFG["home"])
+
+
+def prepare_account_dir(account):
+    # As the user, like prepare_login_dirs. Links every shared entry except the credentials into the account's
+    # directory; entries the CLI creates later only in the account directory are not shared.
+    prefix = [PYTHON] if MACOS else ["runuser", "-u", CFG["user"], "--", "python3"]
+    command(*prefix, "-c", """
+import os, pathlib, stat, sys
+home, account, shared_mount = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+os.umask(0o077)
+root = home / '.fen-accounts'
+for p in (root, root / account, root / account / '.claude-docker'):
+    p.mkdir(exist_ok=True, mode=0o700)
+    if not stat.S_ISDIR(p.lstat().st_mode): raise SystemExit('Account directory cannot be a symlink')
+shared, mine = home / '.claude-docker', root / account / '.claude-docker'
+for name in ('projects', 'todos', 'plugins', 'skills', 'agents', 'commands'):
+    (shared / name).mkdir(exist_ok=True, mode=0o700)
+for entry in shared.iterdir():
+    if entry.name in ('.credentials.json', '.device-keys.json'): continue
+    link = mine / entry.name
+    if not os.path.lexists(link): link.symlink_to(shared_mount + '/' + entry.name)
+p = root / account / '.claude-docker.json'
+if not p.exists():
+    fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, 'w') as f: f.write('{}\\n')
+if not stat.S_ISREG(p.lstat().st_mode): raise SystemExit('Login JSON must be a regular file')
+""", CFG["home"], account, SHARED_CLAUDE)
 
 
 def next_slot(registry):
@@ -1289,7 +1567,8 @@ def next_slot(registry):
     return next((i for i in range(64) if i not in used), None)
 
 
-def register(tool, workspace, run_id=None, backend=None, manager=False, workspace_pinned=False, selected=None):
+def register(tool, workspace, run_id=None, backend=None, manager=False, workspace_pinned=False, selected=None, account=None,
+             auto=False, approver=None):
     name = run_id or new_run_id()
     if not RUN_ID.fullmatch(name):
         raise ValueError("Invalid run ID")
@@ -1309,14 +1588,17 @@ def register(tool, workspace, run_id=None, backend=None, manager=False, workspac
                       launcher_start=process_start(os.getpid()),
                       backend=backend, manager=manager, workspace_pinned=workspace_pinned,
                       boot_id=boot_id(),
-                      agent_container="fen-" + name, browser_container="fen-browser-" + name)
+                      agent_container="fen-" + name, browser_container="fen-browser-" + name,
+                      shared_browser=bool(CFG.get("share_browser")), account=account, auto=auto,
+                      approver=str(approver) if approver else None)
         directory = private_dir("runs/" + name)
         (directory / "config").mkdir(mode=0o755)
         (directory / "config").chmod(0o755)
-        private_dir("runs/" + name + "/artifacts", 1000)
         # Every run gets an empty mount point; only managers receive a socket.
         (directory / "management").mkdir(mode=0o755)
         (directory / "management").chmod(0o755)
+        (directory / "approval").mkdir(mode=0o755)
+        (directory / "approval").chmod(0o755)
         token = secrets.token_hex(32)
         atomic(STATE / "secrets/agents" / name, token + "\n", uid=1000)
         write_client_config(record)
@@ -1344,6 +1626,8 @@ def set_run_phase(record, phase):
 
 
 def unregister(record):
+    if record.get("shared_browser"):
+        release_shared_browser(record["run_id"])
     # Stop both network identities before their addresses can be reused.
     for key in ("agent_container", "browser_container"):
         subprocess.run(["docker", "rm", "-f", record[key]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1385,8 +1669,26 @@ def run_agent(args):
     uid = int(os.environ.get("SUDO_UID", "0"))
     if not MACOS and uid not in (0, 1000):
         raise ValueError("Run from the configured SSH account")
+    account = getattr(args, "account", None)
+    if account is not None:
+        if args.tool != "claude":
+            raise ValueError("--account is supported for claude only")
+        account_dir(account)  # Validates the name.
+    auto, approver = getattr(args, "auto", False), getattr(args, "approver", None)
+    if (auto or approver) and args.tool != "claude":
+        raise ValueError("--auto is supported for claude only")
+    if approver is not None:
+        if not auto:
+            raise ValueError("--approver requires --auto")
+        if MACOS:
+            raise ValueError("--approver is not supported on macOS yet")
+        approver = Path(approver).resolve()
+        if not approver.is_socket() or approver.lstat().st_uid not in (OPERATOR_UID, 0):
+            raise ValueError("--approver must be a Unix socket owned by " + CFG["user"])
     selected = select_capabilities(getattr(args, "changes", None) or [])
     credential = prepare_capabilities(selected)
+    if args.tool == "codex" and os.geteuid() != 0:
+        check_codex_config(CFG.get("home", Path.home()))
     run_id = args.run_id or new_run_id()
     if args.workspace_pin:
         if args.workspace_pin != run_id or args.workspace is not None or args.action != "run":
@@ -1409,19 +1711,21 @@ def run_agent(args):
         if not gateway_id or inspect(gateway_id)["State"].get("Health", {}).get("Status") != "healthy":
             raise ValueError(f"Gateway is not healthy; run {ADMIN}fen up first")
         prepare_login_dirs()
+        if account:
+            prepare_account_dir(account)
         record = register(args.tool, workspace, run_id, args.backend, args.action == "manage",
-                          workspace_pinned=True, selected=selected)
+                          workspace_pinned=True, selected=selected, account=account, auto=auto, approver=approver)
         if MACOS:
             command("docker", "volume", "create", "--label", "fen.run=" + run_id,
                     socket_volume(run_id), stdout=subprocess.DEVNULL)
         env = runtime_env(record, workspace_source(run_id))
         print(f"Fen run {record['run_id']} · {args.tool} · {workspace}", file=sys.stderr, flush=True)
-        print(f"Browser files: /artifacts (host: {STATE}/runs/{record['run_id']}/artifacts)", file=sys.stderr, flush=True)
+        print(f"Large MCP results: {workspace}/.fen/mcp-output", file=sys.stderr, flush=True)
         invocation = args.command
         if invocation and invocation[0] == "--":
             invocation = invocation[1:]
         tty = [] if sys.stdin.isatty() and sys.stdout.isatty() else ["-T"]
-        with capability_server(record, credential), management_server(record):
+        with capability_server(record, credential), management_server(record), approval_server(record):
             if MACOS:
                 workspace_source(run_id)  # Narrow the path recheck window before Docker mounts it.
             set_run_phase(record, "launching")
@@ -1437,6 +1741,19 @@ def run_agent(args):
             unregister(record)
         else:
             release_workspace(run_id)
+
+
+def configure(name=None, value=None):
+    if value is not None:
+        with locked():
+            settings = load(SETTINGS)
+            settings[name] = value == "true"
+            atomic(SETTINGS, settings)
+            CFG.update(settings)
+        print(f"{name} = {value}. New runs use it; running ones keep their setting.")
+        return
+    for option in [name] if name else sorted(OPTIONS):
+        print(f"{option} = {str(bool(CFG.get(option))).lower()}  # {OPTIONS[option]}")
 
 
 def up():
@@ -1474,6 +1791,9 @@ def main(argv=None):
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
     sub.add_parser("update", help="Reinstall and rebuild from the original install source")
+    p = sub.add_parser("config", help="Show or change host settings: " + ", ".join(OPTIONS))
+    p.add_argument("name", nargs="?", choices=sorted(OPTIONS))
+    p.add_argument("value", nargs="?", choices=("true", "false"))
     p = sub.add_parser("dashboard", help="Open the live agent and request dashboard")
     p.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
     for name in ("run", "manage"):
@@ -1487,6 +1807,9 @@ def main(argv=None):
         p.add_argument("--run-id", help=argparse.SUPPRESS)
         p.add_argument("--workspace-pin", help=argparse.SUPPRESS)
         p.add_argument("--backend", choices=("tmux", "screen"), help=argparse.SUPPRESS)
+        p.add_argument("--account", help="Use this account's own Claude login; memory, transcripts and settings stay shared")
+        p.add_argument("--auto", action="store_true", help="Claude auto permission mode instead of skipping permission checks")
+        p.add_argument("--approver", type=Path, help="With --auto: a Unix socket that decides permission prompts (see docs/events-and-control.md)")
         p.add_argument("tool", choices=["claude", "codex"])
         p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("ls", help="List active agents")
@@ -1500,6 +1823,9 @@ def main(argv=None):
     p = sub.add_parser("write", help="Send and submit text to an agent")
     p.add_argument("run_id")
     p.add_argument("text", nargs="?", help="Literal text; omit to read stdin")
+    p = sub.add_parser("vnc", help="View and control an agent's browser through noVNC")
+    p.add_argument("session", help="Session number from fen resume, or a run ID")
+    p.add_argument("--port", type=int, default=0, help="Loopback port to serve on (default: any free port)")
     p = sub.add_parser("resume", help="List sessions or reattach to one")
     p.add_argument("session", nargs="?", help="Session number or run ID; omit to list sessions")
     for name in ("block", "unblock", "stop", "kill"):
@@ -1553,6 +1879,8 @@ def main(argv=None):
         dashboard["stream"](STATE, sys.stdout, sys.stdin)
     elif args.action == "update":
         return command(PYTHON, "-I", ROOT / "scripts/install.py", "--update").returncode
+    elif args.action == "config":
+        configure(args.name, args.value)
     elif args.action == "build":
         compose("--profile", "*", "build")
     elif args.action == "up":
@@ -1577,6 +1905,8 @@ def main(argv=None):
                 raise ValueError("Provide text or pipe it over stdin")
             text = sys.stdin.read(MAX_INPUT + 1)
         write_agent(args.run_id, text)
+    elif args.action == "vnc":
+        view_browser(args.session, args.port)
     elif args.action in ("kill", "stop"):
         kill_agent(args.run_id)
     elif args.action == "status":

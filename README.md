@@ -44,7 +44,9 @@ fen read RUN_ID              # Last 200 lines of terminal text
 fen read RUN_ID --lines 50
 fen write RUN_ID "Run the tests and fix any failures"
 cat task.txt | fen write RUN_ID
-fen kill RUN_ID              # Stop the agent and its browser; keep artifacts
+fen kill RUN_ID              # Stop the agent and its browser; keep saved MCP results
+fen vnc 1                    # View and control session 1's browser in noVNC
+fen vnc RUN_ID               # Or name the run
 
 fen manage codex             # Or: fen manage claude
 ```
@@ -56,6 +58,13 @@ the agent has finished, or was ready to accept a prompt. Inspect its terminal
 before writing. Detached startup is asynchronous, so a new run may take a
 moment to appear in `ls` and become ready. Foreground runs without a multiplexer
 appear in `ls` and can be killed, but cannot be read, written to, or reattached.
+
+`vnc` serves noVNC on a free loopback port (or `--port`) and prints a URL
+carrying a one-time token; on macOS it also opens the URL. Each viewer is a
+`docker exec` stream to x11vnc, which starts on first use and listens only on a
+Unix socket inside the browser container, so no network path or firewall rule
+is added. Sessions are numbered as in `fen resume`. Run one `fen vnc` per agent to watch several at once; several viewers
+can share one browser. On a remote host, forward the port with `ssh -L`.
 
 `ls` reports Docker's actual container state. A registry entry whose launcher
 has died and whose container is gone is marked `stale`; clean it up with
@@ -137,19 +146,19 @@ The writable layer—including `/usr`, `/etc`, `/root`, `/tmp`, and ordinary hom
 files—is discarded when the run ends. It uses Docker's disk storage, not a
 size-limited RAM filesystem.
 
-**Bind mounts persist.** Changes to `/workspace`, CLI login directories and the
-Codex npm cache below modify the host files directly, including when made with
-`sudo`. Browser artifacts and audit logs also persist outside the disposable
-container.
+**Bind mounts persist.** Changes to `/workspace`, the home directory, CLI login
+directories and the Codex npm cache below modify the host files directly, including when made with
+`sudo`. Saved MCP results (in the workspace) and audit logs also persist
+outside the disposable container.
 
 | Host path | Container path |
 | --- | --- |
+| `~/.fen-home` | `/home/codex`, `/home/claude` (shared by every run; the mounts below sit inside it) |
 | `~/.codex-docker` | `/home/codex/.codex` |
 | `~/.npm-codex-docker` | `/home/codex/.npm` |
 | `~/.claude-docker.json` | `/home/claude/.claude.json` |
 | `~/.claude-docker` | `/home/claude/.claude` |
 | Current project directory | `/workspace` |
-| Per-run browser output | `/artifacts`, read-only in the agent |
 
 ## Register custom MCPs
 
@@ -344,6 +353,19 @@ fen run claude auth login
 fen run claude
 ```
 
+Claude runs skip permission checks by default (the container is the boundary). `fen run --auto claude` uses Claude's [auto mode](https://code.claude.com/docs/en/permission-modes.md) instead: its classifier approves routine actions, and anything it would ask about goes to a PermissionRequest hook. Without an approver you get Claude's normal prompt (in `-p` runs, a denial). With `--approver SOCKET`, Fen forwards each prompt to that Unix socket (owned by you) and applies its answer; see [the approver protocol](docs/events-and-control.md#permission-approver).
+
+```sh
+fen run --auto --approver /run/agi/approve.sock --account alice claude -p "..."
+```
+
+To keep several Claude accounts on one host, give a run an account name. Only that account's credentials and `.claude.json` are separate (in `~/.fen-accounts/NAME/`); every other `~/.claude` entry (memory, transcripts, settings, skills, plugins) links to the shared `~/.claude-docker`, so runs on different accounts share them. Entries created later only by an account run stay with that account.
+
+```sh
+fen run --account alice claude auth login
+fen run --detach --account alice claude
+```
+
 Follow the native CLI login prompts. No inference API keys are needed for subscription login. Use the device/browser flow for remote login; no container callback ports are published. Normal Claude/Codex command arguments pass through:
 
 ```sh
@@ -449,7 +471,23 @@ This is Docker isolation on a shared kernel. Browser Chromium currently runs wit
 
 ## MCPs
 
-Built-in and custom HTTP MCPs use `http://gateway:8081/mcp/<name>`. Agents receive their temporary gateway key. Custom stdio MCPs run locally inside the agent. The following integrations are included:
+Built-in and custom HTTP MCPs use `http://gateway:8081/mcp/<name>`, reached through a small bridge inside the agent (`images/mcp_http.py`) that holds the run's temporary gateway key. Custom stdio MCPs run locally inside the agent.
+
+The bridge keeps large results out of the model's context. A tool result over 20,000 characters is written to `/workspace/.fen/mcp-output/<mcp>/` (git-ignored) and replaced by a receipt: path, size, JSON shape and a short preview. Binary content such as downloads and attachments is always written to a file. Every tool also accepts an optional `save_to` path (under `/workspace` or `/tmp`) to send its result straight to a file; with several output files, `save_to` is a directory. Screenshots stay visible inline unless `save_to` is given. In the other direction, `read_from` maps argument names to files, for example `{"records": "/workspace/records.json"}`, so large inputs never pass through the model either: a file for a string argument is sent as text, and others are parsed as JSON. Tools that already define a `save_to` or `read_from` argument keep their own. Credentials, grants and auditing are unchanged: everything still passes through the gateway.
+
+The browser shares no files with the agent. Screenshots, downloads and other files Playwright writes stay in the browser container's `/tmp`, and a wrapper there (`images/playwright-files.mjs`) attaches them to the tool result (up to 25 MB each), where the bridge saves them. Files in the workspace cannot be uploaded to pages.
+
+### Sharing one browser
+
+By default each run gets its own browser with an in-memory profile. To have runs share one browser instead, so agents see the same tabs, cookies and logins:
+
+```sh
+fen config share_browser true    # sudo on Linux; fen config lists settings
+```
+
+Runs started afterwards use the shared browser (`fen-browser-shared`, at `<prefix>.5`); running ones keep what they started with. It starts with the first run that is granted Playwright and stops when the last one ends or drops the grant, losing its profile. `fen vnc` on any of those runs shows the same browser. Its web traffic is attributed to `shared-browser` rather than a run, so block it with `fen block shared-browser`; blocking a run still cuts that agent off from the browser. Agents can act on each other's pages, and files with the same name overwrite each other in the browser's output folder.
+
+The following integrations are included:
 
 | MCP | Runtime / credentials |
 | --- | --- |
@@ -481,7 +519,7 @@ Gmail draft/label operations and Docs/Sheets editing are enabled. Email sending 
 
 Native Codex/Claude inference URLs and subscription authorization pass through the inspecting proxy. Optional gateway routes `/openai/v1/*` and `/anthropic/v1/*` support API keys installed with `fen secret openai-key` or `fen secret anthropic-key`; they are not substituted for your normal CLI login.
 
-## Logs, artifacts and future monitors
+## Logs and future monitors
 
 ```sh
 fen status
@@ -498,7 +536,7 @@ sudo fen gc
 
 Authorization/cookie/credential headers, URL user information and query values are redacted. Model request payloads and generated output are captured separately for the dashboard; other HTTP and WebSocket bodies are not recorded. Paths, headers, prompts and generated output can contain private data. Keep logs private.
 
-Daily files and browser artifacts are **not automatically deleted**. Arrange disk alerts, backup and explicit archival/retention. A full audit disk stops forwarding. Browser output is at `/var/lib/fen/runs/RUN_ID/artifacts`; the corresponding agent sees the same files at `/artifacts`.
+Daily files and saved MCP results are **not automatically deleted**. Arrange disk alerts, backup and explicit archival/retention. A full audit disk stops forwarding. Saved MCP results are in each project's `.fen/mcp-output`.
 
 The monitor contract is documented in [docs/events-and-control.md](docs/events-and-control.md). The sample [monitors/watch.py](monitors/watch.py) can watch logs and block runs after seeing a specified host:
 

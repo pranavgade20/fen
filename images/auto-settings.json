@@ -1,0 +1,7 @@
+{
+  "hooks": {
+    "PermissionRequest": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "python3 /usr/local/lib/fen/permission.py", "timeout": 3600}]}
+    ]
+  }
+}

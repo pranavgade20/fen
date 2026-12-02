@@ -241,6 +241,45 @@ module['main']()
                 self.assertEqual(browser.call_count, 2)
             self.assertEqual(browser.return_value.close.call_count, 2)  # the run's exit removes it too
 
+    def test_shared_browser_serves_every_user_and_stops_with_the_last(self):
+        other = '20261022-120000-89abcdef'
+        containers = {}
+        def start(*args, **kwargs):
+            containers[fen.SHARED_BROWSER] = {'State': {'Running': True}}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
+                patch.object(fen, 'SETTINGS', Path(tmp) / 'host.json'), \
+                patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': [], 'home': tmp}), \
+                patch.object(os, 'chown'), patch.object(fen, 'compose', side_effect=start) as compose, \
+                patch.object(fen, 'inspect', side_effect=containers.get), patch.object(fen, 'wait_healthy'):
+            (Path(tmp) / 'host.json').write_text(json.dumps(fen.CFG))
+            alone = fen.register('codex', '/project', '20261022-120000-00000000', selected=['mcp:playwright'])
+            with redirect_stdout(io.StringIO()):
+                fen.configure('share_browser', 'true')
+            self.assertTrue(json.loads((Path(tmp) / 'host.json').read_text())['share_browser'])
+            first = fen.register('codex', '/project', RUN, selected=['mcp:playwright'])
+            second = fen.register('claude', '/project', other, selected=['mcp:playwright'])
+            self.assertFalse(alone['shared_browser'])
+            self.assertTrue(first['shared_browser'])
+            # Both agents reach the one browser; the run with its own browser is unchanged.
+            clients = json.loads((Path(tmp) / 'config/gateway.json').read_text())['clients']
+            self.assertEqual(clients[first['agent_ip']]['browser_ip'], '172.30.90.5')
+            self.assertEqual(clients[second['agent_ip']]['browser_ip'], '172.30.90.5')
+            self.assertEqual(clients[alone['agent_ip']]['browser_ip'], alone['browser_ip'])
+            self.assertNotIn(first['browser_ip'], clients)
+            self.assertEqual(clients['172.30.90.5']['run_id'], 'shared-browser')
+            self.assertEqual(fen.browser_container(other), 'fen-browser-shared')
+            with patch.object(fen.subprocess, 'run') as run:
+                browsers = [fen.SharedBrowser(first), fen.SharedBrowser(second)]
+                compose.assert_called_once()
+                self.assertEqual(compose.call_args.kwargs['env']['FEN_SHARED_BROWSER'], '1')
+                self.assertEqual(compose.call_args.kwargs['env']['FEN_BROWSER_IP'], '172.30.90.5')
+                run.reset_mock()
+                browsers[0].close()
+                run.assert_not_called()
+                fen.release_shared_browser(other)  # As fen kill does through unregister.
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], ['docker', 'rm', '-f', 'fen-browser-shared'])
+
     def test_old_runs_reject_patch_before_sending_commands(self):
         with patch.object(fen, 'active_run', return_value={'run_id': RUN}), \
                 patch.object(fen.socket, 'socket') as sock:

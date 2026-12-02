@@ -7,7 +7,6 @@ import tomllib
 
 tool = os.environ['FEN_AGENT']
 config = json.loads(Path('/run/fen/client.json').read_text())
-os.environ['FEN_MCP_TOKEN'] = config['token']
 args = sys.argv[1:]
 if args and args[0] == '--fen-shell':
     os.execvp('bash', ['bash', *args[1:]])
@@ -25,7 +24,11 @@ if tool == 'codex':
 else:
     # --mcp-config is variadic. A following boolean option must terminate it
     # before positional prompts or subcommands such as "auth login".
-    command = ['claude', '--dangerously-skip-permissions', '--mcp-config', '/run/fen/mcp.json', '--strict-mcp-config']
+    # --auto: Claude's auto mode decides; prompts go to the PermissionRequest hook (permission.py), which asks the
+    # run's approver through the host when one is configured.
+    permissions = (['--permission-mode', 'auto', '--settings', '/usr/local/share/fen-auto-settings.json']
+                   if config.get('auto') else ['--dangerously-skip-permissions'])
+    command = ['claude', *permissions, '--mcp-config', '/run/fen/mcp.json', '--strict-mcp-config']
 if config.get('manager'):
     instructions = Path('/usr/local/share/fen-manager.txt').read_text()
     if tool == 'codex':

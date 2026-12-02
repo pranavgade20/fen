@@ -1,4 +1,5 @@
 """Run only inside a disposable test sandbox, from integration.py."""
+import base64
 import json
 import ipaddress
 import os
@@ -116,17 +117,13 @@ Path("/workspace/" + tool + ".persistent-marker").write_text(os.environ["FEN_RUN
 mcp("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                    "clientInfo": {"name": "fen-test", "version": "1"}})
 mcp("tools/call", {"name": "browser_navigate", "arguments": {"url": "https://example.com"}})
-mcp("tools/call", {"name": "browser_take_screenshot", "arguments": {"filename": "fen-test.png"}})
-artifacts = list(Path("/artifacts").rglob("fen-test.png"))
-assert artifacts and artifacts[0].read_bytes().startswith(b"\x89PNG"), "Screenshot not readable in sandbox"
-try:
-    Path("/artifacts/bad-write").write_text("bad")
-    raise AssertionError("Agent artifact mount is writable")
-except OSError:
-    pass
-Path("/workspace/" + tool + ".ready").write_text(json.dumps({
-    "run_id": os.environ["FEN_RUN_ID"], "screenshot": str(artifacts[0]),
-}))
+shot = mcp("tools/call", {"name": "browser_take_screenshot", "arguments": {"filename": "fen-test.png"}})
+# The browser shares no mount with the agent; files arrive inside the result.
+blobs = [item["resource"] for item in shot["content"] if item.get("type") == "resource"]
+assert blobs and blobs[0]["uri"].endswith("fen-test.png"), shot
+assert base64.b64decode(blobs[0]["blob"]).startswith(b"\x89PNG"), "Screenshot not returned to sandbox"
+assert not Path("/artifacts").exists(), "Agent still mounts browser output"
+Path("/workspace/" + tool + ".ready").write_text(json.dumps({"run_id": os.environ["FEN_RUN_ID"]}))
 deadline = time.monotonic() + 180
 while not Path("/workspace/continue").exists():
     assert time.monotonic() < deadline, "Host test did not continue"

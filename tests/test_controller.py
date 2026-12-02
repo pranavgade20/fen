@@ -29,6 +29,25 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(env["FEN_WORKSPACE"], "/home/agent/project")
         self.assertEqual(env["FEN_AGENT_IP"], "172.30.90.20")
 
+    def test_agent_term_falls_back_when_image_lacks_terminfo(self):
+        for term, expected in [("tmux-256color", "tmux-256color"), ("xterm", "xterm"),
+                               ("xterm-kitty", "xterm-256color"), ("", "xterm-256color")]:
+            with patch.dict(os.environ, {"TERM": term}):
+                self.assertEqual(fen.agent_term(), expected)
+
+    def test_codex_config_rejects_remote_keys_on_fen_mcps(self):
+        with tempfile.TemporaryDirectory() as home, patch.object(fen, "custom_mcps", return_value={}):
+            config = Path(home) / ".codex-docker/config.toml"
+            config.parent.mkdir()
+            fen.check_codex_config(home)  # No config yet.
+            config.write_text('[mcp_servers.playwright]\nurl = "http://old/mcp"\n'
+                              '[mcp_servers.fireflies]\nenabled_tools = ["a"]\n'
+                              '[mcp_servers.mine]\nurl = "http://mine/mcp"\n')
+            with self.assertRaisesRegex(ValueError, r"playwright\] url") as error:
+                fen.check_codex_config(home)
+            self.assertNotIn("fireflies", str(error.exception))
+            self.assertNotIn("mine", str(error.exception))
+
     def test_workspace_rejects_home_and_login_dirs_but_accepts_projects(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve() / "home"

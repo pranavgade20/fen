@@ -30,7 +30,8 @@ class MacOSTests(unittest.TestCase):
         # Docker Desktop's kernel rejects ct expressions in the bridge family.
         self.assertNotIn("ct state", bridge)
         self.assertIn("ip saddr 172.30.90.2 tcp sport { 8080,8081 } accept", bridge)
-        self.assertIn("ip saddr 172.30.90.128-172.30.90.191 ip daddr 172.30.90.2 tcp sport 8931 accept", bridge)
+        self.assertIn("ip saddr { 172.30.90.5,172.30.90.128-172.30.90.191 } ip daddr 172.30.90.2 tcp sport 8931 accept", bridge)
+        self.assertIn("ip saddr 172.30.90.2 ip daddr { 172.30.90.5,172.30.90.128-172.30.90.191 } tcp dport 8931 accept", bridge)
         self.assertTrue(bridge.rstrip().endswith("}"))
         self.assertIn("counter drop", bridge)
 

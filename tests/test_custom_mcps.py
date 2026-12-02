@@ -192,6 +192,10 @@ else:
                 claude = json.loads((directory / 'config/mcp.json').read_text())['mcpServers']
                 codex = tomllib.loads((directory / 'config/mcp.toml').read_text())['mcp_servers']
                 self.assertEqual(claude['local-tools']['args'][-1], 'local-tools')
+                # HTTP MCPs reach the gateway through the bridge that saves large results.
+                bridged = ['/usr/local/lib/fen/mcp_http.py', 'issues']
+                self.assertEqual((claude['issues']['args'], codex['issues']['args']), (bridged, bridged))
+                self.assertNotIn('url', claude['issues'])
                 self.assertTrue(codex['local-tools']['enabled'])
                 self.assertNotIn('fen_agents', claude)
                 self.assertNotIn('top-secret', json.dumps(result))

@@ -26,6 +26,7 @@ COPY --chmod=755 fen-client.py /usr/local/bin/fen
 COPY --chmod=755 github.py /usr/local/bin/gh
 COPY mcp.py /usr/local/lib/fen/mcp.py
 COPY mcp_stdio.py /usr/local/lib/fen/mcp_stdio.py
+COPY mcp_http.py /usr/local/lib/fen/mcp_http.py
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 RUN ln -s /run/fen/docker.sock /var/run/docker.sock \
@@ -36,6 +37,8 @@ RUN ln -s /run/fen/docker.sock /var/run/docker.sock \
     && git config --system url.https://github.com/.insteadOf 'git@github.com:' \
     && git config --system --add url.https://github.com/.insteadOf 'ssh://git@github.com/'
 COPY manager-instructions.txt /usr/local/share/fen-manager.txt
+COPY permission.py /usr/local/lib/fen/permission.py
+COPY auto-settings.json /usr/local/share/fen-auto-settings.json
 ENV FEN_AGENT=${AGENT}
 USER 1000:1000
 WORKDIR /workspace
