@@ -280,6 +280,40 @@ module['main']()
                 run.assert_called_once()
                 self.assertEqual(run.call_args.args[0], ['docker', 'rm', '-f', 'fen-browser-shared'])
 
+    def test_slack_service_is_enabled_by_its_token_and_reads_only_configured_channels(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
+                patch.object(fen, 'SETTINGS', Path(tmp) / 'host.json'), \
+                patch.object(fen, 'CFG', {'prefix': '172.30.90', 'egress_prefix': '172.30.91', 'blocked_networks': [], 'home': tmp}), \
+                patch.object(os, 'chown'), patch.object(fen, 'install_firewall'), \
+                patch.object(fen, 'compose') as compose:
+            (Path(tmp) / 'host.json').write_text(json.dumps(fen.CFG))
+            self.assertNotIn('slack', fen.enabled_mcps())
+            fen.atomic(Path(tmp) / 'services/slack/credentials/token', 'xoxb-test\n')
+            self.assertNotIn('slack', fen.enabled_mcps())  # also needs its source
+            with self.assertRaisesRegex(ValueError, 'absolute path'):
+                fen.configure('slack_mcp_source', 'slack-mcp')
+            (Path(tmp) / 'slack-mcp').mkdir()
+            (Path(tmp) / 'slack-mcp/package.json').write_text('{}')
+            with patch.object(fen, 'ROOT', Path(tmp)), redirect_stdout(io.StringIO()):
+                fen.configure('slack_mcp_source', str(Path(tmp) / 'slack-mcp'))
+            self.assertIn(f"FEN_SLACK_MCP={tmp}/slack-mcp\n", (Path(tmp) / '.env').read_text())
+            self.assertIn('slack', fen.enabled_mcps())
+            with self.assertRaisesRegex(ValueError, 'channel IDs'):
+                fen.configure('slack_channels', '#general')
+            with patch.object(fen, 'ROOT', Path(tmp)), redirect_stdout(io.StringIO()):
+                fen.configure('slack_channels', 'C0123, G0456,C0123')
+            self.assertEqual(json.loads((Path(tmp) / 'host.json').read_text())['slack_channels'], 'C0123,G0456')
+            fen.up()
+            self.assertIn('slack', compose.call_args.args)
+            self.assertEqual((Path(tmp) / 'services/slack/credentials/channels').read_text(), 'C0123,G0456\n')
+            fen.render_registry()
+            gateway = json.loads((Path(tmp) / 'config/gateway.json').read_text())
+            self.assertEqual(gateway['clients']['172.30.90.6'], {'name': 'slack', 'role': 'service', 'domains': ['slack.com']})
+            self.assertEqual(gateway['mcps']['slack']['host'], '172.30.90.6')
+            self.assertEqual(gateway['mcps']['slack']['secret'], 'slack-mcp-key')
+            with patch.dict(fen.CFG, egress_prefix='172.30.91'):
+                self.assertIn('172.30.90.6', fen.firewall_text())
+
     def test_old_runs_reject_patch_before_sending_commands(self):
         with patch.object(fen, 'active_run', return_value={'run_id': RUN}), \
                 patch.object(fen.socket, 'socket') as sock:

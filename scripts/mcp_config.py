@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}')
 RESERVED = {'fen', 'fen_agents', 'playwright', 'openaiDeveloperDocs',
-            'airtable', 'fireflies', 'gmail', 'missive'}
+            'airtable', 'fireflies', 'gmail', 'missive', 'slack'}
 LIMIT = 1024 * 1024
 
 

@@ -108,7 +108,7 @@ Flags are repeatable and applied in order. `-a` means `--add`, and `-d` means
 current set, while `run` and `manage` start from the default set.
 
 * `mcp:NAME`: enable or disable a configured MCP. Built-in names are `playwright`,
-  `openaiDeveloperDocs`, `gmail`, `missive`, `airtable`, and `fireflies`.
+  `openaiDeveloperDocs`, `gmail`, `missive`, `slack`, `airtable`, and `fireflies`.
   Credential-backed MCPs must be configured on the host first. The default
   includes Playwright, OpenAI developer docs, and every MCP with configured
   credentials. Adding an MCP does not provision credentials or start services;
@@ -300,7 +300,7 @@ cd ~/projects/fen
 ./install.sh
 ```
 
-The Google and Missive MCPs are submodules in `vendor/` ([gsuite-mcp](https://github.com/pranavgade20/gsuite-mcp), [missive-mcp](https://github.com/pranavgade20/missive-mcp)). In an existing clone, run `git submodule update --init` after pulling.
+The Google and Missive MCPs are submodules in `vendor/` ([gsuite-mcp](https://github.com/pranavgade20/gsuite-mcp), [missive-mcp](https://github.com/pranavgade20/missive-mcp)). The Slack MCP is built from a slack-mcp checkout elsewhere on the host; see [MCPs](#mcps). In an existing clone, run `git submodule update --init` after pulling.
 
 The installer requests sudo automatically, installs host dependencies, copies
 the source into `/opt/fen`, builds the images, generates the host CA and service
@@ -498,6 +498,7 @@ The following integrations are included:
 | `openaiDeveloperDocs` | Remote public endpoint |
 | `gmail` | Separate HTTPS container; Gmail, Calendar, Docs, Sheets and Drive |
 | `missive` | Separate HTTPS container; Missive token stays there |
+| `slack` | Separate HTTPS container; Slack bot token stays there. Reads only the channels in `fen config slack_channels` |
 | `airtable` | Remote MCP; token injected by gateway |
 | `fireflies` | Remote MCP; token injected by gateway |
 
@@ -509,16 +510,19 @@ sudo fen import-google /secure/path/google
 
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
+sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
+sudo fen config slack_channels C0123,C0456                   # channels it may read
+sudo fen config slack_mcp_source /home/agent/projects/aisb-bots/slack-mcp
 sudo fen secret airtable-token < /secure/path/airtable-token
 sudo fen secret fireflies-token < /secure/path/fireflies-token
 sudo fen up
 ```
 
-New runs receive the enabled MCPs automatically. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive` after changing credentials in already-running services.
+New runs receive the enabled MCPs automatically. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive slack` after changing credentials in already-running services.
 
 For initial Google authorization, follow the trusted local stdio setup in [the gsuite-mcp README](https://github.com/pranavgade20/gsuite-mcp#readme), then import the resulting token file. Google OAuth remains an interactive account authorization step. OAuth access tokens for remote MCPs may expire; refresh them with their issuer and replace them using `fen secret`. Fen does not currently implement an OAuth refresh manager for Airtable or Fireflies.
 
-Gmail draft/label operations and Docs/Sheets editing are enabled. Email sending and Calendar writes are disabled. Missive drafts are enabled and sending is disabled. These flags are in `compose.yaml`. Remote Google setup and arbitrary server-file download tools are disabled to protect the service's credentials.
+Gmail draft/label operations and Docs/Sheets editing are enabled. Email sending and Calendar writes are disabled. Missive drafts are enabled and sending is disabled. Slack is read-only: posting, reactions and uploads are off, and it refuses channels outside `slack_channels` (an empty list reads nothing; the bot must also be invited to each channel). These flags are in `compose.yaml`; `slack_channels` takes effect at the next `fen up`. The slack service is built from `slack_mcp_source`, which must be a checkout agents cannot write to (never a run workspace), since that code holds the token; after pulling new slack-mcp code, run `sudo fen build && sudo fen up`. Remote Google setup and arbitrary server-file download tools are disabled to protect the service's credentials.
 
 Native Codex/Claude inference URLs and subscription authorization pass through the inspecting proxy. Optional gateway routes `/openai/v1/*` and `/anthropic/v1/*` support API keys installed with `fen secret openai-key` or `fen secret anthropic-key`; they are not substituted for your normal CLI login.
 

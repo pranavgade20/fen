@@ -41,9 +41,13 @@ ADMIN = "" if MACOS else "sudo "  # How to spell administrative commands in mess
 CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
-MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive")
+MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive", "slack")
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
+# Text settings for the slack MCP; they apply at the next fen up.
+TEXT_OPTIONS = {"slack_channels": "Slack channel IDs the slack MCP may read, comma-separated (C… or G…)",
+                "slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from"}
+SLACK_CHANNEL = re.compile(r"[CG][A-Z0-9]{2,20}")
 SHARED_BROWSER = "fen-browser-shared"
 # On macOS this is Docker Desktop's socket inside its VM, not a host path.
 DOCKER_SOCKET = Path("/var/run/docker.sock")
@@ -1046,6 +1050,8 @@ def enabled_mcps():
         names.append("gmail")
     if (STATE / "services/missive/credentials/token").is_file():
         names.append("missive")
+    if (STATE / "services/slack/credentials/token").is_file() and CFG.get("slack_mcp_source"):
+        names.append("slack")
     return names
 
 
@@ -1055,6 +1061,7 @@ def render_registry():
         prefix + ".3": {"name": "gmail", "role": "service",
                        "domains": ["googleapis.com", "accounts.google.com"]},
         prefix + ".4": {"name": "missive", "role": "service", "domains": ["public.missiveapp.com"]},
+        prefix + ".6": {"name": "slack", "role": "service", "domains": ["slack.com"]},
     }
     shared = False
     for record in load(STATE / "registry.json", {}).values():
@@ -1085,6 +1092,8 @@ def render_registry():
                       "internal": True, "secret": "gmail-mcp-key"},
             "missive": {"host": prefix + ".4", "port": 8443, "scheme": "https", "path": "/mcp",
                         "internal": True, "secret": "missive-mcp-key"},
+            "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
+                      "internal": True, "secret": "slack-mcp-key"},
             "airtable": {"host": "mcp.airtable.com", "port": 443, "scheme": "https",
                          "path": "/mcp", "secret": "airtable-token"},
             "fireflies": {"host": "api.fireflies.ai", "port": 443, "scheme": "https",
@@ -1105,7 +1114,7 @@ def firewall_text():
         # replies statelessly: agents and browsers lack NET_RAW and cannot
         # spoof the trusted gateway and service source addresses.
         replies = f"""ip saddr {prefix}.2 tcp sport {{ 8080,8081 }} accept
-  ip saddr {{ {prefix}.3,{prefix}.4 }} ip daddr {prefix}.2 tcp sport 8443 accept
+  ip saddr {{ {prefix}.3,{prefix}.4,{prefix}.6 }} ip daddr {prefix}.2 tcp sport 8443 accept
   ip saddr {{ {prefix}.5,{prefix}.128-{prefix}.191 }} ip daddr {prefix}.2 tcp sport 8931 accept"""
     else:
         replies = "ct state established,related accept"
@@ -1134,7 +1143,7 @@ table bridge fen {{
   ether type arp accept
   {replies}
   ip daddr {prefix}.2 tcp dport {{ 8080,8081 }} accept
-  ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4 }} tcp dport 8443 accept
+  ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4,{prefix}.6 }} tcp dport 8443 accept
   ip saddr {prefix}.2 ip daddr {{ {prefix}.5,{prefix}.128-{prefix}.191 }} tcp dport 8931 accept
   counter drop
  }}
@@ -1210,7 +1219,7 @@ def prepare_ca():
     atomic(STATE / "trust/ca.pem", (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
     atomic(STATE / "trust/bundle.pem", CA_BUNDLE.read_text() +
            (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
-    for name, num in (("gmail", 3), ("missive", 4)):
+    for name, num in (("gmail", 3), ("missive", 4), ("slack", 6)):
         tls = private_dir("services/" + name + "/tls", 1000)
         valid = (tls / "server.crt").is_file() and subprocess.run(
             ["openssl", "x509", "-checkend", "2592000", "-noout", "-in", str(tls / "server.crt")],
@@ -1227,6 +1236,13 @@ def prepare_ca():
             for file in ("server.key", "server.crt"):
                 chown(tls / file, 1000)
                 (tls / file).chmod(0o600)
+
+
+def write_env():
+    # The slack service builds from source outside Fen, so it only exists once slack_mcp_source is set.
+    slack = f"FEN_SLACK_MCP={CFG['slack_mcp_source']}\n" if CFG.get("slack_mcp_source") else ""
+    atomic(ROOT / ".env", f"FEN_STATE={STATE}\nFEN_PREFIX={CFG['prefix']}\n"
+           f"FEN_EGRESS_PREFIX={CFG['egress_prefix']}\nFEN_HOME={CFG['home']}\n" + slack)
 
 
 def init(args):
@@ -1271,14 +1287,14 @@ def init(args):
     private_dir("events", 1000)
     private_dir("services/gmail/google", 1000)
     private_dir("services/missive/credentials", 1000)
+    private_dir("services/slack/credentials", 1000)
     if not (STATE / "control/policy.json").exists():
         atomic(STATE / "control/policy.json", {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}, 0o644)
-    for service in ("gmail", "missive"):
+    for service in ("gmail", "missive", "slack"):
         path = STATE / "secrets" / (service + "-mcp-key")
         if not path.exists():
             atomic(path, secrets.token_hex(32) + "\n", uid=1000)
-    atomic(ROOT / ".env", f"FEN_STATE={STATE}\nFEN_PREFIX={CFG['prefix']}\n"
-           f"FEN_EGRESS_PREFIX={CFG['egress_prefix']}\nFEN_HOME={CFG['home']}\n")
+    write_env()
     prepare_ca()
     with locked():
         render_registry()
@@ -1745,15 +1761,33 @@ def run_agent(args):
 
 def configure(name=None, value=None):
     if value is not None:
+        if name == "slack_channels":
+            channels = [c.strip() for c in value.split(",") if c.strip()]
+            if not all(SLACK_CHANNEL.fullmatch(c) for c in channels):
+                raise ValueError("slack_channels takes channel IDs (C… or G…), comma-separated")
+            value = ",".join(dict.fromkeys(channels))
+        elif name == "slack_mcp_source":
+            if value and not (Path(value).is_absolute() and (Path(value) / "package.json").is_file()):
+                raise ValueError("slack_mcp_source must be an absolute path to a slack-mcp checkout")
+        elif value not in ("true", "false"):
+            raise ValueError(f"{name} takes true or false")
         with locked():
             settings = load(SETTINGS)
-            settings[name] = value == "true"
+            settings[name] = value if name in TEXT_OPTIONS else value == "true"
             atomic(SETTINGS, settings)
             CFG.update(settings)
-        print(f"{name} = {value}. New runs use it; running ones keep their setting.")
+            if name == "slack_mcp_source":
+                write_env()
+        if name in TEXT_OPTIONS:
+            print(f"{name} = {value}. Run {ADMIN}fen up to apply it.")
+        else:
+            print(f"{name} = {value}. New runs use it; running ones keep their setting.")
         return
-    for option in [name] if name else sorted(OPTIONS):
-        print(f"{option} = {str(bool(CFG.get(option))).lower()}  # {OPTIONS[option]}")
+    for option in [name] if name else sorted([*OPTIONS, *TEXT_OPTIONS]):
+        if option in TEXT_OPTIONS:
+            print(f"{option} = {CFG.get(option, '')}  # {TEXT_OPTIONS[option]}")
+        else:
+            print(f"{option} = {str(bool(CFG.get(option))).lower()}  # {OPTIONS[option]}")
 
 
 def up():
@@ -1764,6 +1798,9 @@ def up():
         services.append("gmail")
     if "missive" in mcps:
         services.append("missive")
+    if "slack" in mcps:
+        atomic(STATE / "services/slack/credentials/channels", CFG.get("slack_channels", "") + "\n", 0o644, uid=1000)
+        services.append("slack")
     compose("up", "-d", "--wait", "--wait-timeout", "90", *services)
 
 
@@ -1791,9 +1828,9 @@ def main(argv=None):
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
     sub.add_parser("update", help="Reinstall and rebuild from the original install source")
-    p = sub.add_parser("config", help="Show or change host settings: " + ", ".join(OPTIONS))
-    p.add_argument("name", nargs="?", choices=sorted(OPTIONS))
-    p.add_argument("value", nargs="?", choices=("true", "false"))
+    p = sub.add_parser("config", help="Show or change host settings: " + ", ".join([*OPTIONS, *TEXT_OPTIONS]))
+    p.add_argument("name", nargs="?", choices=sorted([*OPTIONS, *TEXT_OPTIONS]))
+    p.add_argument("value", nargs="?")
     p = sub.add_parser("dashboard", help="Open the live agent and request dashboard")
     p.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
     for name in ("run", "manage"):
@@ -1835,7 +1872,7 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("--run")
     p = sub.add_parser("secret")
-    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token"])
+    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token"])
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
     args = ap.parse_args(argv)
@@ -1882,7 +1919,8 @@ def main(argv=None):
     elif args.action == "config":
         configure(args.name, args.value)
     elif args.action == "build":
-        compose("--profile", "*", "build")
+        profiles = ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "runs", "tools"]
+        compose(*(arg for profile in profiles for arg in ("--profile", profile)), "build")
     elif args.action == "up":
         up()
     elif args.action in ("run", "manage"):
@@ -1949,6 +1987,8 @@ def main(argv=None):
         path = STATE / "secrets" / args.name
         if args.name == "missive-token":
             path = STATE / "services/missive/credentials/token"
+        if args.name == "slack-token":
+            path = STATE / "services/slack/credentials/token"
         atomic(path, value + "\n", uid=1000)
         print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":

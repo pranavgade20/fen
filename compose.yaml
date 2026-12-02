@@ -136,6 +136,35 @@ services:
       timeout: 3s
       retries: 12
 
+  slack:
+    <<: *restricted
+    profiles: [slack]
+    image: fen-slack:local
+    # Built from slack-mcp outside Fen: fen config slack_mcp_source.
+    build: {context: ./images, dockerfile: slack.Dockerfile, additional_contexts: {src: "${FEN_SLACK_MCP:-./vendor/slack-mcp}"}}
+    restart: unless-stopped
+    networks:
+      mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.6"}
+    environment:
+      <<: *proxy
+      SLACK_TOKEN_FILE: /credentials/token
+      # Read-only by default. The channel allowlist is fen config slack_channels.
+      SLACK_ENABLE_POST: "false"
+      SLACK_ENABLE_REACT: "false"
+      SLACK_ENABLE_UPLOAD: "false"
+    volumes:
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/slack/tls:/tls:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/slack/credentials:/credentials:ro
+      - ${FEN_STATE:-/var/lib/fen}/secrets/slack-mcp-key:/auth/mcp-key:ro
+    mem_limit: 1g
+    cpus: 1
+    healthcheck:
+      test: [CMD, node, -e, "require('https').get('https://127.0.0.1:8443/mcp',{servername:'slack',ca:require('fs').readFileSync('/trust/ca.pem')},r=>process.exit(r.statusCode===401?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   # fen run allocates a fresh run ID, fixed addresses, and temporary mounts,
   # then executes `docker compose run --rm` using these service definitions.
   codex:
