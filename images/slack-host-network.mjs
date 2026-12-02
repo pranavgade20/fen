@@ -6,8 +6,6 @@ import {loadConfig} from './dist/src/config.js';
 import {SlackClient, WRITE_METHODS} from './dist/src/client.js';
 import {createServer, newCache} from './dist/src/server.js';
 
-// fen config slack_channels; fen up writes it next to the token.
-process.env.SLACK_READ_CHANNELS = readFileSync('/credentials/channels','utf8').trim();
 const config = await loadConfig();
 const writes = [...(config.enablePost ? WRITE_METHODS.post : []), ...(config.enableReact ? WRITE_METHODS.react : []),
   ...(config.enableUpload ? WRITE_METHODS.upload : [])];

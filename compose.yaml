@@ -148,7 +148,8 @@ services:
     environment:
       <<: *proxy
       SLACK_TOKEN_FILE: /credentials/token
-      # Read-only by default. The channel allowlist is fen config slack_channels.
+      # Every channel the bot has been invited to, read-only.
+      SLACK_READ_CHANNELS: "*"
       SLACK_ENABLE_POST: "false"
       SLACK_ENABLE_REACT: "false"
       SLACK_ENABLE_UPLOAD: "false"

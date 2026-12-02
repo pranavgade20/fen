@@ -44,10 +44,8 @@ MAX_INPUT = 1024 * 1024
 MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive", "slack")
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
-# Text settings for the slack MCP; they apply at the next fen up.
-TEXT_OPTIONS = {"slack_channels": "Slack channel IDs the slack MCP may read, comma-separated (C… or G…)",
-                "slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from"}
-SLACK_CHANNEL = re.compile(r"[CG][A-Z0-9]{2,20}")
+# Text settings; slack_mcp_source applies at the next fen build and fen up.
+TEXT_OPTIONS = {"slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from"}
 SHARED_BROWSER = "fen-browser-shared"
 # On macOS this is Docker Desktop's socket inside its VM, not a host path.
 DOCKER_SOCKET = Path("/var/run/docker.sock")
@@ -1761,12 +1759,7 @@ def run_agent(args):
 
 def configure(name=None, value=None):
     if value is not None:
-        if name == "slack_channels":
-            channels = [c.strip() for c in value.split(",") if c.strip()]
-            if not all(SLACK_CHANNEL.fullmatch(c) for c in channels):
-                raise ValueError("slack_channels takes channel IDs (C… or G…), comma-separated")
-            value = ",".join(dict.fromkeys(channels))
-        elif name == "slack_mcp_source":
+        if name == "slack_mcp_source":
             if value and not (Path(value).is_absolute() and (Path(value) / "package.json").is_file()):
                 raise ValueError("slack_mcp_source must be an absolute path to a slack-mcp checkout")
         elif value not in ("true", "false"):
@@ -1799,7 +1792,6 @@ def up():
     if "missive" in mcps:
         services.append("missive")
     if "slack" in mcps:
-        atomic(STATE / "services/slack/credentials/channels", CFG.get("slack_channels", "") + "\n", 0o644, uid=1000)
         services.append("slack")
     compose("up", "-d", "--wait", "--wait-timeout", "90", *services)
 
