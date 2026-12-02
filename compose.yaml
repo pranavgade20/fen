@@ -114,7 +114,7 @@ services:
     <<: *restricted
     profiles: [missive]
     image: fen-missive:local
-    build: {context: ./vendor/missive-mcp, dockerfile: ../../images/missive.Dockerfile}
+    build: {context: ./vendor/missive-mcp, dockerfile: ../../images/missive.Dockerfile, additional_contexts: {fen: ./images}}
     restart: unless-stopped
     networks:
       mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.4"}

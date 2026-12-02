@@ -1,0 +1,6 @@
+[submodule "vendor/gsuite-mcp"]
+	path = vendor/gsuite-mcp
+	url = https://github.com/pranavgade20/gsuite-mcp.git
+[submodule "vendor/missive-mcp"]
+	path = vendor/missive-mcp
+	url = https://github.com/pranavgade20/missive-mcp.git

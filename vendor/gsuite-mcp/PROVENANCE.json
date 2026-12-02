@@ -1,6 +1,0 @@
-{
-  "source": "gsuite-mcp",
-  "base_commit": "5aec8dfed37ff1aac943eb18033470fcf382df40",
-  "includes_working_tree_changes": true,
-  "snapshot_date": "2026-10-20"
-}

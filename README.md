@@ -295,9 +295,12 @@ or a Mac with Docker Desktop (see [macOS](#macos)). Allow roughly 8 GB for image
 From your source directory on that host:
 
 ```sh
+git clone --recurse-submodules https://github.com/pranavgade20/fen.git ~/projects/fen
 cd ~/projects/fen
 ./install.sh
 ```
+
+The Google and Missive MCPs are submodules in `vendor/` ([gsuite-mcp](https://github.com/pranavgade20/gsuite-mcp), [missive-mcp](https://github.com/pranavgade20/missive-mcp)). In an existing clone, run `git submodule update --init` after pulling.
 
 The installer requests sudo automatically, installs host dependencies, copies
 the source into `/opt/fen`, builds the images, generates the host CA and service
@@ -513,7 +516,7 @@ sudo fen up
 
 New runs receive the enabled MCPs automatically. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive` after changing credentials in already-running services.
 
-For initial Google authorization, follow the trusted local stdio setup in [the vendored Google README](vendor/gsuite-mcp/README.md), then import the resulting token file. Google OAuth remains an interactive account authorization step. OAuth access tokens for remote MCPs may expire; refresh them with their issuer and replace them using `fen secret`. Fen does not currently implement an OAuth refresh manager for Airtable or Fireflies.
+For initial Google authorization, follow the trusted local stdio setup in [the gsuite-mcp README](https://github.com/pranavgade20/gsuite-mcp#readme), then import the resulting token file. Google OAuth remains an interactive account authorization step. OAuth access tokens for remote MCPs may expire; refresh them with their issuer and replace them using `fen secret`. Fen does not currently implement an OAuth refresh manager for Airtable or Fireflies.
 
 Gmail draft/label operations and Docs/Sheets editing are enabled. Email sending and Calendar writes are disabled. Missive drafts are enabled and sending is disabled. These flags are in `compose.yaml`. Remote Google setup and arbitrary server-file download tools are disabled to protect the service's credentials.
 

@@ -35,7 +35,8 @@ class InstallTests(unittest.TestCase):
         self.source = self.base / "source with spaces"
         self.runtime = self.base / "runtime"
         self.source.mkdir()
-        for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "compose.yaml"):
+        for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "compose.yaml",
+                     *(f"{module}/package.json" for module in installer.SUBMODULES)):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("source\n")

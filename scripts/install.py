@@ -21,6 +21,7 @@ DEFAULT_STATE = str(Path.home() / ".fen/state") if MACOS else "/var/lib/fen"
 PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
             "node_modules", "dist", ".DS_Store"}
+SUBMODULES = ("vendor/gsuite-mcp", "vendor/missive-mcp")
 PACKAGES = ["docker.io", "docker-compose", "nftables", "openssl", "ca-certificates",
             "python3", "sudo", "git", "gh", "tmux", "screen"]
 
@@ -58,6 +59,9 @@ def validate_source(path):
     for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "compose.yaml"):
         if not (path / name).is_file() or (path / name).is_symlink():
             raise ValueError(f"Not a Fen source directory: {path} (missing {name})")
+    for name in SUBMODULES:
+        if not (path / name / "package.json").is_file():
+            raise ValueError(f"Missing {name} in {path}; run git submodule update --init")
 
 
 def ignored(directory, names):
@@ -91,7 +95,7 @@ def fetch_source(source):
             if Path(url).is_absolute():
                 url = Path(url).as_uri()
             command(*prefix, "git", "-c", "advice.detachedHead=false", "clone",
-                    "--depth", "1", "--single-branch", *flags, "--", url, path, env=env)
+                    "--depth", "1", "--single-branch", "--recurse-submodules", "--shallow-submodules", *flags, "--", url, path, env=env)
             if not source.get("ref"):
                 source["ref"] = command(*prefix, "git", "-C", path, "symbolic-ref", "--short", "HEAD",
                                         capture_output=True, text=True, env=env).stdout.strip()

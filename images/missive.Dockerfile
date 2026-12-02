@@ -8,6 +8,6 @@ RUN npm run build && npm prune --omit=dev
 FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=build /app /app
-COPY host-network.mjs /app/host-network.mjs
+COPY --from=fen missive-host-network.mjs /app/host-network.mjs
 USER node
 CMD ["node", "host-network.mjs"]
