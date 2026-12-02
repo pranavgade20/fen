@@ -1,11 +1,12 @@
 # Fen
 
-Disposable Claude Code and Codex containers, with one browser per run and a single audited HTTP(S) gateway. This repository contains the Compose project, images, gateway, firewall, launcher, MCP source, deployment scripts, and tests. It does not depend on sibling checkouts.
+Disposable Claude Code, Codex and Antigravity CLI containers, with one browser per run and a single audited HTTP(S) gateway. This repository contains the Compose project, images, gateway, firewall, launcher, MCP source, deployment scripts, and tests. It does not depend on sibling checkouts.
 
 ```sh
 cd ~/projects/my-project
 fen run codex
 fen run claude
+fen run antigravity
 ```
 
 Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser, and removes both containers on exit. The browser runs only while the run holds `mcp:playwright`; `fen run -d mcp:playwright` starts no browser, and `fen patch` starts or removes it live. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
@@ -131,6 +132,7 @@ credential for subsequent commands. Neither drop reverses completed host
 actions or revokes credentials an agent has already copied.
 
 Fen generates `/run/fen/mcp.toml` for Codex and `/run/fen/mcp.json` for Claude
+and Antigravity (whose `~/.gemini/config/mcp_config.json` is a link to it)
 without rewriting shared login configuration. Drops revoke gateway access,
 including existing MCP streams. Clients can cache their initial tool catalog,
 so a small `fen` MCP is always available: its `list_tools` and `call_tool` tools
@@ -153,11 +155,12 @@ outside the disposable container.
 
 | Host path | Container path |
 | --- | --- |
-| `~/.fen-home` | `/home/codex`, `/home/claude` (shared by every run; the mounts below sit inside it) |
+| `~/.fen-home` | `/home/codex`, `/home/claude`, `/home/antigravity` (shared by every run; the mounts below sit inside it) |
 | `~/.codex-docker` | `/home/codex/.codex` |
 | `~/.npm-codex-docker` | `/home/codex/.npm` |
 | `~/.claude-docker.json` | `/home/claude/.claude.json` |
 | `~/.claude-docker` | `/home/claude/.claude` |
+| `~/.antigravity-docker` | `/home/antigravity/.gemini` |
 | Current project directory | `/workspace` |
 
 ## Register custom MCPs
@@ -354,7 +357,19 @@ fen run codex
 
 fen run claude auth login
 fen run claude
+
+fen run antigravity          # Sign in from the first interactive run (remote OAuth: open the link, paste the code)
 ```
+
+Antigravity (`agy`, Google's terminal agent) is a pinned native binary with auto-update disabled; bump
+`CLI_VERSION` and the URLs and SHA-512 sums in the `antigravity` service of `compose.yaml` together, from
+`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and
+`linux_arm64.json`). It runs with `--dangerously-skip-permissions`; `--auto`, `--account` and `fen manage` are
+Claude/Codex only. Headless runs (`fen run antigravity -p '...' --output-format json`) need a prior interactive sign-in.
+Google documents that `agy` keeps its sign-in in the OS keyring (Secret Service over D-Bus), which the container
+lacks. If sign-in does not persist across runs, the documented alternative is a Gemini API key (`"modelProvider":
+"gemini"` in `~/.antigravity-docker/antigravity-cli/settings.json` plus `GEMINI_API_KEY`), which Fen does not pass
+into containers yet.
 
 Claude runs skip permission checks by default (the container is the boundary). `fen run --auto claude` uses Claude's [auto mode](https://code.claude.com/docs/en/permission-modes.md) instead: its classifier approves routine actions, and anything it would ask about goes to a PermissionRequest hook. Without an approver you get Claude's normal prompt (in `-p` runs, a denial). With `--approver SOCKET`, Fen forwards each prompt to that Unix socket (owned by you) and applies its answer; see [the approver protocol](docs/events-and-control.md#permission-approver).
 

@@ -1,6 +1,14 @@
 FROM node:24-bookworm-slim
 ARG AGENT
 ARG CLI_VERSION
+# Antigravity CLI: a native binary with no npm package. URLs and SHA-512 sums come from
+# https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_{amd64,arm64}.json
+# (what https://antigravity.google/cli/install.sh reads); bump all four together with CLI_VERSION.
+ARG AGY_URL_AMD64
+ARG AGY_SHA512_AMD64
+ARG AGY_URL_ARM64
+ARG AGY_SHA512_ARM64
+ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git gh curl wget vim-tiny build-essential python3 python3-venv procps \
     ca-certificates openssh-client ripgrep less jq sudo \
@@ -9,6 +17,16 @@ RUN usermod -l "$AGENT" -d "/home/$AGENT" -m node \
     && groupmod -n "$AGENT" node \
     && mkdir -p /workspace && chown 1000:1000 /workspace \
     && if [ "$AGENT" = codex ]; then npm install -g "@openai/codex@$CLI_VERSION"; \
+       elif [ "$AGENT" = antigravity ]; then \
+         case "$TARGETARCH" in \
+           arm64) url="$AGY_URL_ARM64" sum="$AGY_SHA512_ARM64" ;; \
+           *) url="$AGY_URL_AMD64" sum="$AGY_SHA512_AMD64" ;; \
+         esac \
+         && curl -fsSL -o /tmp/agy.tar.gz "$url" \
+         && echo "$sum  /tmp/agy.tar.gz" | sha512sum -c - \
+         && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+         && install -m 755 /tmp/antigravity /usr/local/bin/agy \
+         && rm -f /tmp/agy.tar.gz /tmp/antigravity; \
        else npm install -g "@anthropic-ai/claude-code@$CLI_VERSION"; fi
 RUN printf '%s\n' \
       "$AGENT ALL=(ALL) NOPASSWD: ALL" \
@@ -40,6 +58,8 @@ COPY manager-instructions.txt /usr/local/share/fen-manager.txt
 COPY permission.py /usr/local/lib/fen/permission.py
 COPY auto-settings.json /usr/local/share/fen-auto-settings.json
 ENV FEN_AGENT=${AGENT}
+# Fen pins agent versions in the image; the binary is root-owned and must not self-update.
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 USER 1000:1000
 WORKDIR /workspace
 ENTRYPOINT ["python3", "/usr/local/bin/fen-entrypoint"]
