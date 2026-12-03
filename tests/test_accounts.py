@@ -64,11 +64,31 @@ class AccountTests(unittest.TestCase):
             self.assertEqual(os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", code, str(self.home)]), 0)
         home = self.home / ".fen-home"
         self.assertEqual(home.stat().st_mode & 0o777, 0o700)
-        for name in (".claude", ".claude-shared", ".codex", ".npm"):
+        for name in (".claude", ".claude-shared", ".codex", ".npm", ".gemini"):
             self.assertTrue((home / name).is_dir())
         self.assertTrue((home / ".claude.json").is_file())
         with self.assertRaises(ValueError):
             fen.validate_workspace(home, self.home, os.getuid())
+        # Antigravity's MCP config is a link to the run's own grants, and a replaced one is refused.
+        link = self.home / ".antigravity-docker/config/mcp_config.json"
+        self.assertEqual(os.readlink(link), "/run/fen/mcp.json")
+        with self.assertRaises(ValueError):
+            fen.validate_workspace(self.home / ".antigravity-docker", self.home, os.getuid())
+        link.unlink()
+        link.write_text("{}")
+        self.assertNotEqual(os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", code, str(self.home)]), 0)
+
+    def test_antigravity_runs_but_does_not_manage(self):
+        with patch.object(fen.os, "geteuid", return_value=1000), \
+                patch.object(fen, "start_session", return_value=0) as start:
+            fen.main(["run", "--detach", "antigravity", "-p", "hi"])
+            self.assertEqual((start.call_args.args[0].tool, start.call_args.args[0].command), ("antigravity", ["-p", "hi"]))
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                fen.main(["manage", "--detach", "antigravity"])
+        args = argparse.Namespace(action="run", tool="antigravity", account="U123", changes=[], run_id=None,
+                                  workspace_pin=None, workspace=None, command=[])
+        with self.assertRaises(ValueError):
+            fen.run_agent(args)
 
     def test_detached_sessions_keep_the_account(self):
         args = argparse.Namespace(action="run", tool="claude", workspace=Path("/tmp/a project"), command=[], detach=True, account="U123")

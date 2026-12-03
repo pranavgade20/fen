@@ -21,6 +21,9 @@ if tool == 'codex':
             else:
                 value = json.dumps(value)
             command += ['-c', f'mcp_servers.{name}.{key}={value}']
+elif tool == 'antigravity':
+    # MCPs: ~/.gemini/config/mcp_config.json links to /run/fen/mcp.json (scripts/fen.py prepare_login_dirs).
+    command = ['agy', '--dangerously-skip-permissions']
 else:
     # --mcp-config is variadic. A following boolean option must terminate it
     # before positional prompts or subcommands such as "auth login".

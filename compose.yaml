@@ -251,6 +251,49 @@ services:
     mem_limit: 4g
     cpus: 2
 
+  antigravity:
+    <<: *agent
+    profiles: [runs]
+    image: antigravity-sandbox:fen
+    build:
+      context: ./images
+      dockerfile: agent.Dockerfile
+      args:
+        AGENT: antigravity
+        CLI_VERSION: "1.5.22"
+        AGY_URL_AMD64: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64/cli_linux_x64.tar.gz
+        AGY_SHA512_AMD64: eeaee801572073a8fa8c1b9faaac62fd2d7e9b76e8b9bd27d5f14707cfa5c64ee8661e08e57ebba8a25efe0714c5fe9d029a29e0412c352eb6714c9699d1fb35
+        AGY_URL_ARM64: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-arm/cli_linux_arm64.tar.gz
+        AGY_SHA512_ARM64: c42f8dbf045f4041634155bcc42ad8297cbe34bf6c3e08da87cb31d9b857556496dc6bb06c57ada81e6010457c750008bacd7a4d6d599b3c951870681a857f2b
+    networks:
+      mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
+    environment:
+      <<: [*proxy, *terminal]
+      HOME: /home/antigravity
+      FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+    volumes:
+      # Persistent home shared by every run; see the codex service.
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.fen-home
+        target: /home/antigravity
+        bind: {create_host_path: false}
+      # Settings, trusted workspaces and conversations. config/mcp_config.json is a symlink to the
+      # run's /run/fen/mcp.json (scripts/fen.py prepare_login_dirs), so each run sees its own MCP grants.
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.antigravity-docker
+        target: /home/antigravity/.gemini
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_WORKSPACE:-.}
+        target: /workspace
+        bind: {create_host_path: false}
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/management:/run/fen-management:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/approval:/run/fen-approval:ro
+    mem_limit: 4g
+    cpus: 2
+
   browser:
     <<: *restricted
     profiles: [runs]

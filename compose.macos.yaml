@@ -15,6 +15,7 @@ x-sockets: &sockets
 services:
   codex: *sockets
   claude: *sockets
+  antigravity: *sockets
 
   vm:
     profiles: [tools]

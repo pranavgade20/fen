@@ -1336,7 +1336,8 @@ WantedBy=multi-user.target
 def validate_workspace(path, home, uid):
     path, home = Path(path).resolve(strict=True), Path(home).resolve(strict=True)
     forbidden = [home, Path("/"), ROOT, STATE, home / ".ssh", home / '.fen',
-                 *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker", ".fen-accounts", ".fen-home"))]
+                 *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker", ".antigravity-docker",
+                                    ".fen-accounts", ".fen-home"))]
     if path == home or home.is_relative_to(path):
         raise ValueError("Run inside a project directory, not your home or one of its parents")
     if any(path.is_relative_to(p) or p.is_relative_to(path) for p in forbidden[2:]):
@@ -1526,7 +1527,7 @@ def prepare_login_dirs():
 import os, pathlib, stat, sys
 home=pathlib.Path(sys.argv[1])
 os.umask(0o077)
-for name in ('.codex-docker','.npm-codex-docker','.claude-docker'):
+for name in ('.codex-docker','.npm-codex-docker','.claude-docker','.antigravity-docker'):
     p=home/name
     p.mkdir(exist_ok=True,mode=0o700)
     if not stat.S_ISDIR(p.lstat().st_mode):raise SystemExit('Login mount cannot be a symlink')
@@ -1535,11 +1536,20 @@ if not p.exists():
     fd=os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
     with os.fdopen(fd,'w') as f:f.write('{}\\n')
 if not stat.S_ISREG(p.lstat().st_mode):raise SystemExit('Login JSON must be a regular file')
+# Antigravity reads MCPs only from ~/.gemini/config/mcp_config.json. Point it at the run's own
+# /run/fen/mcp.json (a container path, dangling on the host) so the shared directory holds no grants.
+c=home/'.antigravity-docker'/'config'
+c.mkdir(exist_ok=True,mode=0o700)
+if not stat.S_ISDIR(c.lstat().st_mode):raise SystemExit('.antigravity-docker/config cannot be a symlink')
+p=c/'mcp_config.json'
+if not os.path.lexists(p):p.symlink_to('/run/fen/mcp.json')
+if not (stat.S_ISLNK(p.lstat().st_mode) and os.readlink(p)=='/run/fen/mcp.json'):
+    raise SystemExit('Replace .antigravity-docker/config/mcp_config.json with a link to /run/fen/mcp.json; Fen provides MCPs')
 # Persistent home for every run, with mount points for the login mounts inside it.
 h=home/'.fen-home'
 h.mkdir(exist_ok=True,mode=0o700)
 if not stat.S_ISDIR(h.lstat().st_mode):raise SystemExit('Home mount cannot be a symlink')
-for name in ('.claude','.claude-shared','.codex','.npm'):
+for name in ('.claude','.claude-shared','.codex','.npm','.gemini'):
     p=h/name
     if not os.path.lexists(p):p.mkdir(mode=0o700)
     if not stat.S_ISDIR(p.lstat().st_mode):raise SystemExit(f'.fen-home/{name} must be a directory')
@@ -1839,7 +1849,8 @@ def main(argv=None):
         p.add_argument("--account", help="Use this account's own Claude login; memory, transcripts and settings stay shared")
         p.add_argument("--auto", action="store_true", help="Claude auto permission mode instead of skipping permission checks")
         p.add_argument("--approver", type=Path, help="With --auto: a Unix socket that decides permission prompts (see docs/events-and-control.md)")
-        p.add_argument("tool", choices=["claude", "codex"])
+        # Antigravity has no documented way to add the manager instructions, so it can't manage.
+        p.add_argument("tool", choices=["claude", "codex", "antigravity"] if name == "run" else ["claude", "codex"])
         p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("ls", help="List active agents")
     p.add_argument("--json", action="store_true")
