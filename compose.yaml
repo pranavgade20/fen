@@ -96,6 +96,7 @@ services:
       GMAIL_ENABLE_SEND: "false"
       DOCS_ENABLE_WRITE: "true"
       SHEETS_ENABLE_WRITE: "true"
+      DRIVE_ENABLE_WRITE: "true"
       CALENDAR_ENABLE_WRITE: "false"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
