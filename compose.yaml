@@ -66,6 +66,7 @@ services:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_STATE:-/var/lib/fen}/events:/logs
       - ${FEN_STATE:-/var/lib/fen}/control:/control:ro
+      - ${FEN_STATE:-/var/lib/fen}/approvals:/approvals:ro
     mem_limit: 2g
     cpus: 2
     healthcheck:
@@ -96,6 +97,8 @@ services:
       GMAIL_ENABLE_SEND: "false"
       DOCS_ENABLE_WRITE: "true"
       SHEETS_ENABLE_WRITE: "true"
+      DRIVE_ENABLE_WRITE: "true"
+      DRIVE_ENABLE_TRASH: "true"  # only behind the gateway's confirm_tools (scripts/fen.py)
       CALENDAR_ENABLE_WRITE: "false"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
@@ -122,6 +125,7 @@ services:
       <<: *proxy
       MISSIVE_TOKEN_FILE: /credentials/token
       MISSIVE_ENABLE_DRAFTS: "true"
+      MISSIVE_ENABLE_LABELS: "true"
       MISSIVE_ENABLE_SEND: "false"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro

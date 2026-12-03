@@ -669,18 +669,25 @@ def approval_server(record):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    path = STATE / "runs" / record["run_id"] / "approval" / "fen.sock"
-    server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
-    server.daemon_threads = True
-    chown(path, 1000)
-    path.chmod(0o600)
-    with server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield
-        finally:
+    # The agent's hook uses the first socket; the gateway uses the second to confirm MCP tools listed in a
+    # route's confirm_tools (gateway/gateway.py) before forwarding them, so the agent can't skip it.
+    paths = [STATE / "runs" / record["run_id"] / "approval" / "fen.sock",
+             STATE / "approvals" / (record["run_id"] + ".sock")]
+    servers = []
+    try:
+        for path in paths:
+            path.unlink(missing_ok=True)
+            server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
+            server.daemon_threads = True
+            servers.append((server, path))
+            chown(path, 1000)
+            path.chmod(0o600)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield
+    finally:
+        for server, path in servers:
             server.shutdown()
+            server.server_close()
             path.unlink(missing_ok=True)
 
 
@@ -1086,8 +1093,9 @@ def render_registry():
     atomic(STATE / "config/gateway.json", {
         "clients": clients, "blocked_networks": CFG["blocked_networks"],
         "mcps": {
+            # confirm_tools: the gateway asks the run's approver (Slack Allow/Deny) before forwarding.
             "gmail": {"host": prefix + ".3", "port": 8443, "scheme": "https", "path": "/mcp",
-                      "internal": True, "secret": "gmail-mcp-key"},
+                      "internal": True, "secret": "gmail-mcp-key", "confirm_tools": ["drive_trash_file", "drive_trash_files"]},
             "missive": {"host": prefix + ".4", "port": 8443, "scheme": "https", "path": "/mcp",
                         "internal": True, "secret": "missive-mcp-key"},
             "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
@@ -1276,7 +1284,7 @@ def init(args):
     STATE = Path(CFG["state"])
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     STATE.chmod(0o700)
-    for folder in ("config", "control"):
+    for folder in ("config", "control", "approvals"):
         (STATE / folder).mkdir(exist_ok=True)
         (STATE / folder).chmod(0o755)
     private_dir("runs")

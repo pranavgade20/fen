@@ -194,3 +194,17 @@ mode. Requests are answered concurrently and may wait up to an hour (the hook's 
 times out or answers invalid JSON, the request is denied and Claude sees why. Claude's deny rules still apply to an
 allowed request.
 
+## MCP tool confirmation
+
+A route in `gateway.json` can list `confirm_tools` (set in `scripts/fen.py`; currently `gmail`: `drive_trash_file` and `drive_trash_files`).
+For those tools the gateway buffers the JSON-RPC body and, before forwarding a `tools/call` (and before adding the MCP's
+credential), asks the run's approver through a second per-run socket the launcher serves at
+`$FEN_STATE/approvals/<run_id>.sock` (mounted read-only into the gateway at `/approvals`). The request uses the same
+protocol as the hook, with `"tool_name": "mcp__<mcp>__<tool>"`, the call's arguments as `tool_input`, `"mcp_server"`
+and `"permission_mode": "mcp_confirmation"`. Because the check runs in the gateway, an agent can't skip it by calling the
+MCP route directly.
+
+On `allow` the call is forwarded unchanged (`updatedInput` is ignored). On `deny`, a missing approver, an approver error,
+a timeout (about an hour), a non-JSON body or a JSON-RPC batch containing such a call, the MCP never receives it: the
+agent gets a tool error (or HTTP 400). Each decision is logged as an `mcp_confirmation` event with the run, MCP, tool and
+outcome.

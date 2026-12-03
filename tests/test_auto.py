@@ -63,6 +63,26 @@ class ApproverTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fen.approver_decision(self.record, request)
 
+    def test_approval_server_serves_the_agent_hook_and_the_gateway(self):
+        state = Path(tempfile.mkdtemp(dir="/tmp"))
+        (state / "runs" / RUN / "approval").mkdir(parents=True); (state / "approvals").mkdir()
+        hook, gateway = state / "runs" / RUN / "approval/fen.sock", state / "approvals" / (RUN + ".sock")
+        with patch.object(fen, "STATE", state), patch.object(fen, "chown"):
+            with fen.approval_server(self.record):
+                for path in (hook, gateway):
+                    self.path.unlink(missing_ok=True)
+                    seen = approver(self.path, {"behavior": "deny", "message": "No"})
+                    with socket.socket(socket.AF_UNIX) as connection:
+                        connection.connect(str(path))
+                        with connection.makefile("rwb") as stream:
+                            stream.write(json.dumps({"tool_name": "mcp__gmail__drive_trash_file", "tool_input": {"file_id_or_url": "x"},
+                                                     "mcp_server": "gmail", "permission_mode": "mcp_confirmation"}).encode() + b"\n")
+                            stream.flush()
+                            self.assertEqual(json.loads(stream.readline()), {"ok": True, "result": {"behavior": "deny", "message": "No"}})
+                    self.assertEqual(seen["request"]["tool_name"], "mcp__gmail__drive_trash_file")
+                    self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            self.assertFalse(hook.exists() or gateway.exists())
+
     def test_missing_approver_socket_is_an_error(self):
         with self.assertRaises(OSError):
             fen.approver_decision(self.record, {"tool_name": "Bash", "tool_input": {}})
