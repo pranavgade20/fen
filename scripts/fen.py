@@ -1699,8 +1699,10 @@ def run_agent(args):
             raise ValueError("--account is supported for claude only")
         account_dir(account)  # Validates the name.
     auto, approver = getattr(args, "auto", False), getattr(args, "approver", None)
-    if (auto or approver) and args.tool != "claude":
-        raise ValueError("--auto is supported for claude only")
+    if auto and args.tool not in ("claude", "antigravity"):
+        raise ValueError("--auto is supported for claude and antigravity only")
+    if approver is not None and args.tool != "claude":
+        raise ValueError("--approver is supported for claude only")
     if approver is not None:
         if not auto:
             raise ValueError("--approver requires --auto")
@@ -1847,7 +1849,7 @@ def main(argv=None):
         p.add_argument("--workspace-pin", help=argparse.SUPPRESS)
         p.add_argument("--backend", choices=("tmux", "screen"), help=argparse.SUPPRESS)
         p.add_argument("--account", help="Use this account's own Claude login; memory, transcripts and settings stay shared")
-        p.add_argument("--auto", action="store_true", help="Claude auto permission mode instead of skipping permission checks")
+        p.add_argument("--auto", action="store_true", help="Claude: auto permission mode; Antigravity: its own permission prompts (e.g. over `agy acp`). Instead of skipping permission checks")
         p.add_argument("--approver", type=Path, help="With --auto: a Unix socket that decides permission prompts (see docs/events-and-control.md)")
         # Antigravity has no documented way to add the manager instructions, so it can't manage.
         p.add_argument("tool", choices=["claude", "codex", "antigravity"] if name == "run" else ["claude", "codex"])

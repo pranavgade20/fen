@@ -364,8 +364,9 @@ fen run antigravity          # Sign in from the first interactive run (remote OA
 Antigravity (`agy`, Google's terminal agent) is a pinned native binary with auto-update disabled; bump
 `CLI_VERSION` and the URLs and SHA-512 sums in the `antigravity` service of `compose.yaml` together, from
 `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and
-`linux_arm64.json`). It runs with `--dangerously-skip-permissions`; `--auto`, `--account` and `fen manage` are
-Claude/Codex only. Headless runs (`fen run antigravity -p '...' --output-format json`) need a prior interactive sign-in.
+`linux_arm64.json`). It runs with `--dangerously-skip-permissions`; `fen run --auto antigravity` keeps Antigravity's own
+permission prompts instead, for a client that answers them (`agy acp` sends each as `session/request_permission`;
+headless `-p` runs deny them). `--approver`, `--account` and `fen manage` are Claude/Codex only. Headless runs (`fen run antigravity -p '...' --output-format json`) need a prior interactive sign-in.
 Google documents that `agy` keeps its sign-in in the OS keyring (Secret Service over D-Bus), which the container
 lacks. If sign-in does not persist across runs, the documented alternative is a Gemini API key (`"modelProvider":
 "gemini"` in `~/.antigravity-docker/antigravity-cli/settings.json` plus `GEMINI_API_KEY`), which Fen does not pass
