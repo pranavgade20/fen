@@ -1095,7 +1095,7 @@ def render_registry():
         "mcps": {
             # confirm_tools: the gateway asks the run's approver (Slack Allow/Deny) before forwarding.
             "gmail": {"host": prefix + ".3", "port": 8443, "scheme": "https", "path": "/mcp",
-                      "internal": True, "secret": "gmail-mcp-key", "confirm_tools": ["drive_trash_file"]},
+                      "internal": True, "secret": "gmail-mcp-key", "confirm_tools": ["drive_trash_file", "drive_trash_files"]},
             "missive": {"host": prefix + ".4", "port": 8443, "scheme": "https", "path": "/mcp",
                         "internal": True, "secret": "missive-mcp-key"},
             "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
