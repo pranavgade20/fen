@@ -1,0 +1,7 @@
+{
+  "fen-approval": {
+    "PreToolUse": [
+      {"matcher": "*", "hooks": [{"type": "command", "command": "python3 /usr/local/lib/fen/agy_gate.py", "timeout": 3600}]}
+    ]
+  }
+}

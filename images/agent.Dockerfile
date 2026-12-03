@@ -57,6 +57,9 @@ RUN ln -s /run/fen/docker.sock /var/run/docker.sock \
 COPY manager-instructions.txt /usr/local/share/fen-manager.txt
 COPY permission.py /usr/local/lib/fen/permission.py
 COPY auto-settings.json /usr/local/share/fen-auto-settings.json
+# Antigravity's PreToolUse gate for --auto; ~/.gemini/config/hooks.json links here (scripts/fen.py prepare_login_dirs).
+COPY agy_gate.py /usr/local/lib/fen/agy_gate.py
+COPY agy-hooks.json /usr/local/share/fen-agy-hooks.json
 ENV FEN_AGENT=${AGENT}
 # Fen pins agent versions in the image; the binary is root-owned and must not self-update.
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true

@@ -364,8 +364,8 @@ fen run antigravity          # Sign in from the first interactive run (remote OA
 Antigravity (`agy`, Google's terminal agent) is a pinned native binary with auto-update disabled; bump
 `CLI_VERSION` and the URLs and SHA-512 sums in the `antigravity` service of `compose.yaml` together, from
 `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json` (and
-`linux_arm64.json`). It runs with `--dangerously-skip-permissions`; `--auto`, `--account` and `fen manage` are
-Claude/Codex only. Headless runs (`fen run antigravity -p '...' --output-format json`) need a prior interactive sign-in.
+`linux_arm64.json`). It runs with `--dangerously-skip-permissions` (headless, Antigravity denies whatever it would ask
+about); `--auto` adds Fen's tool gate (below); `--account` and `fen manage` are Claude/Codex only. Headless runs (`fen run antigravity -p '...' --output-format json`) need a prior interactive sign-in.
 Google documents that `agy` keeps its sign-in in the OS keyring (Secret Service over D-Bus), which the container
 lacks. If sign-in does not persist across runs, the documented alternative is a Gemini API key (`"modelProvider":
 "gemini"` in `~/.antigravity-docker/antigravity-cli/settings.json` plus `GEMINI_API_KEY`), which Fen does not pass
@@ -375,6 +375,19 @@ Claude runs skip permission checks by default (the container is the boundary). `
 
 ```sh
 fen run --auto --approver /run/agi/approve.sock --account alice claude -p "..."
+```
+
+`fen run --auto antigravity` is the closest Antigravity gets. Its own Auto mode needs a terminal sandbox the container
+can't provide, and it has no PermissionRequest event, so Fen links `~/.gemini/config/hooks.json` to a PreToolUse hook
+(`images/agy_gate.py`). In `--auto` runs the hook allows routine tool calls and sends risky ones (pushes to the default
+branch or without a branch, force pushes, history rewrites, recursive deletes outside `/tmp`, uploads with curl/wget,
+writing `gh` commands, deleting/sending/sharing MCP tools and Airtable writes, writes outside `/workspace` and `/tmp`,
+and anything touching Fen's or Antigravity's settings) to the same approver, in the same protocol (`tool_name` is
+Antigravity's, e.g. `run_command`). Without an approver those are denied. These are fixed rules, not a classifier like
+Claude's, and the agent has `sudo` in its container, so treat the gate as a guard against mistakes.
+
+```sh
+fen run --auto --approver /run/agi/approve.sock antigravity --output-format json -p "..."
 ```
 
 To keep several Claude accounts on one host, give a run an account name. Only that account's credentials and `.claude.json` are separate (in `~/.fen-accounts/NAME/`); every other `~/.claude` entry (memory, transcripts, settings, skills, plugins) links to the shared `~/.claude-docker`, so runs on different accounts share them. Entries created later only by an account run stay with that account.

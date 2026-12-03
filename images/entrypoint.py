@@ -23,6 +23,8 @@ if tool == 'codex':
             command += ['-c', f'mcp_servers.{name}.{key}={value}']
 elif tool == 'antigravity':
     # MCPs: ~/.gemini/config/mcp_config.json links to /run/fen/mcp.json (scripts/fen.py prepare_login_dirs).
+    # Antigravity's own prompts can't be answered headless (it denies them), so it always skips them. With --auto the
+    # PreToolUse hook (agy_gate.py, linked from ~/.gemini/config/hooks.json) sends risky calls to the approver instead.
     command = ['agy', '--dangerously-skip-permissions']
 else:
     # --mcp-config is variadic. A following boolean option must terminate it

@@ -77,6 +77,14 @@ class AccountTests(unittest.TestCase):
         link.unlink()
         link.write_text("{}")
         self.assertNotEqual(os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", code, str(self.home)]), 0)
+        link.unlink()
+        # Its hooks are the image's PreToolUse gate (images/agy-hooks.json), and a replaced file is refused too.
+        hooks = self.home / ".antigravity-docker/config/hooks.json"
+        self.assertEqual(os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", code, str(self.home)]), 0)
+        self.assertEqual(os.readlink(hooks), "/usr/local/share/fen-agy-hooks.json")
+        hooks.unlink()
+        hooks.write_text("{}")
+        self.assertNotEqual(os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", code, str(self.home)]), 0)
 
     def test_antigravity_runs_but_does_not_manage(self):
         with patch.object(fen.os, "geteuid", return_value=1000), \

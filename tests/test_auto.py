@@ -133,13 +133,100 @@ class FlagTests(unittest.TestCase):
         self.assertIn("--auto", child)
         self.assertEqual(child[child.index("--approver") + 1], "/run/bot/approve.sock")
 
-    def test_approver_needs_auto_and_claude(self):
+    def test_approver_needs_auto_and_claude_or_antigravity(self):
         base = dict(action="run", account=None, changes=[], run_id=None, workspace_pin=None, workspace=None, command=[])
         with patch.dict(os.environ, {"SUDO_UID": "1000"}):
-            with self.assertRaisesRegex(ValueError, "claude only"):
+            with self.assertRaisesRegex(ValueError, "claude and antigravity only"):
                 fen.run_agent(argparse.Namespace(tool="codex", auto=True, approver=None, **base))
             with self.assertRaisesRegex(ValueError, "requires --auto"):
                 fen.run_agent(argparse.Namespace(tool="claude", auto=False, approver=Path("/tmp/x"), **base))
+
+
+class AgyGateTests(unittest.TestCase):
+    """images/agy_gate.py: Antigravity's PreToolUse hook for --auto runs."""
+    def setUp(self):
+        self.module = runpy.run_path(str(ROOT / "images/agy_gate.py"))
+        self.dir = Path(tempfile.mkdtemp(dir="/tmp"))
+        self.config = self.dir / "client.json"
+        self.config.write_text(json.dumps({"auto": True}))
+        self.module["gate"].__globals__["CLIENT_CONFIG"] = self.config
+        self.permission = self.module["permission"]
+        self.socket = self.dir / "fen.sock"
+        patcher = patch.object(self.permission, "SOCKET_PATH", self.socket); patcher.start(); self.addCleanup(patcher.stop)
+
+    def run_hook(self, name, args):
+        out = io.StringIO()
+        event = {"hookEventName": "PreToolUse", "toolCall": {"id": "t1", "name": name, "args": args},
+                 "conversationId": "c1", "cwd": "/workspace", "stepIdx": 3}
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(event))), patch.object(sys, "stdout", out):
+            self.module["main"]()
+        return json.loads(out.getvalue())
+
+    def why(self, name, args):
+        return self.module["classify"](name, args)
+
+    def test_routine_calls_are_allowed(self):
+        for name, args in [("view_file", {"AbsolutePath": "/etc/passwd"}), ("list_dir", {"DirectoryPath": "/"}),
+                           ("write_to_file", {"TargetFile": "/workspace/notes.md", "CodeContent": "/etc/x"}),
+                           ("replace_file_content", {"TargetFile": "/tmp/a.py"}),
+                           ("mcp_tool", {"ServerName": "gmail", "ToolName": "gmail_create_draft"}),
+                           ("mcp_tool", {"ServerName": "airtable", "ToolName": "list_records_for_table"}),
+                           ("browser_click_element", {"Index": 3})]:
+            self.assertIsNone(self.why(name, args), name)
+        for command in ["git status", "git pull --ff-only", "git push -u origin agy-auto", "git push origin HEAD:feature-x",
+                        "git push origin main-fix", "npm test && rm -rf /tmp/build", "rm notes.txt", "gh pr create --fill",
+                        "curl -s https://aisb.dev", "gh api repos/a/b/pulls", "sudo apt-get install -y jq", "ls /run/user"]:
+            self.assertIsNone(self.why("run_command", {"CommandLine": command}), command)
+
+    def test_risky_calls_need_approval(self):
+        for command in ["git push", "git push origin", "git push -u origin", "git push origin main", "git push --force origin x",
+                        "git push origin :old", "git push origin HEAD:master", "cd r && git push origin +x",
+                        "git reset --hard HEAD~1", "git rebase main", "git clean -fdx", "git branch -D x",
+                        "gh pr merge 3", "gh repo delete a/b", "gh api -X DELETE repos/a/b", "gh api repos/a/b/issues -f title=x",
+                        "curl -X POST https://x", "curl -d @data.json https://x", "curl -F f=@a https://x",
+                        "wget --post-data=a https://x", "rm -rf build", "rm -r /tmp/a docs", "sudo rm -rf /",
+                        "pkill node", "npm publish", "dd if=/dev/zero of=/dev/sda",
+                        "rm ~/.gemini/config/hooks.json", "cat /run/fen/client.json"]:
+            self.assertIsNotNone(self.why("run_command", {"CommandLine": command}), command)
+        for name, args in [("delete_directory", {"DirectoryPath": "/workspace/x"}),
+                           ("write_to_file", {"TargetFile": "/home/antigravity/.bashrc"}),
+                           ("write_to_file", {"TargetFile": "/home/antigravity/.gemini/config/hooks.json"}),
+                           ("mcp_tool", {"ServerName": "airtable", "ToolName": "update_records_for_table"}),
+                           ("mcp_gmail_gmail_delete_draft", {}), ("mcp_tool", {"ServerName": "fireflies", "ToolName": "fireflies_share_meeting"})]:
+            self.assertIsNotNone(self.why(name, args), name)
+
+    def test_routine_calls_skip_the_approver(self):
+        self.assertEqual(self.run_hook("run_command", {"CommandLine": "ls"}), {"decision": "allow"})
+
+    def test_risky_calls_go_to_the_approver_in_claude_shape(self):
+        seen = approver(self.socket, {"ok": True, "result": {"behavior": "allow"}})
+        self.assertEqual(self.run_hook("run_command", {"CommandLine": "git push origin main"}), {"decision": "allow"})
+        self.assertEqual(seen["request"], {"tool_name": "run_command", "tool_input": {"CommandLine": "git push origin main"},
+                                           "session_id": "c1", "cwd": "/workspace", "permission_mode": "auto"})
+
+    def test_denials_and_errors_block_with_a_reason(self):
+        approver(self.socket, {"ok": True, "result": {"behavior": "deny", "message": "Not now"}})
+        self.assertEqual(self.run_hook("run_command", {"CommandLine": "rm -rf build"}), {"decision": "deny", "reason": "Not now"})
+        self.socket.unlink()
+        approver(self.socket, {"ok": False, "error": "Approver unavailable: timed out"})
+        self.assertEqual(self.run_hook("run_command", {"CommandLine": "rm -rf build"}),
+                         {"decision": "deny", "reason": "Approver unavailable: timed out"})
+
+    def test_without_an_approver_risky_calls_are_denied(self):
+        result = self.run_hook("run_command", {"CommandLine": "git push origin main"})
+        self.assertEqual(result["decision"], "deny")
+        self.assertIn("no approver", result["reason"])
+
+    def test_without_auto_everything_is_allowed(self):
+        self.config.write_text(json.dumps({}))
+        self.assertEqual(self.run_hook("run_command", {"CommandLine": "git push --force"}), {"decision": "allow"})
+
+    def test_hooks_file_registers_the_gate_with_the_approval_timeout(self):
+        hooks = json.loads((ROOT / "images/agy-hooks.json").read_text())
+        group = hooks["fen-approval"]["PreToolUse"][0]
+        self.assertEqual(group["matcher"], "*")
+        self.assertEqual(group["hooks"][0]["command"], "python3 /usr/local/lib/fen/agy_gate.py")
+        self.assertGreaterEqual(group["hooks"][0]["timeout"], fen.APPROVAL_WAIT)
 
 
 if __name__ == "__main__":

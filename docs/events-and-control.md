@@ -174,6 +174,12 @@ captured content are displayed as text, never executed.
 `/run/fen-approval/fen.sock`; the host side lives in the run's launcher (`approval_server`), outside every container
 mount. Runs without an approver get an empty directory, and the hook prints nothing.
 
+`fen run --auto --approver PATH antigravity` uses the same socket and protocol from a PreToolUse hook
+(`images/agy_gate.py`, linked from `~/.gemini/config/hooks.json`) that forwards only the calls its rules mark as risky.
+Requests carry Antigravity's tool name and arguments (`{"tool_name": "run_command", "tool_input": {"CommandLine": ...}}`),
+its conversation ID as `session_id`, and `permission_mode: "auto"`; an `updatedInput` on allow becomes the hook's
+`overwrite`.
+
 For each prompt the launcher opens `PATH`, which must be a Unix socket owned by the operator or root, writes one JSON line
 and reads one JSON line:
 
