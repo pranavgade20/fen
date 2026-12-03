@@ -86,6 +86,7 @@ class Gateway:
         self.clients = self.config["clients"]
         self.secrets = Path(os.environ.get("GATEWAY_SECRETS", "/secrets"))
         self.policy_file = Path(os.environ.get("FEN_POLICY", "/control/policy.json")) if config is None else None
+        self.approvals = Path(os.environ.get("FEN_APPROVALS", "/approvals"))
         self.policy_mtime = None
         self.policy = {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}
         self.active = {}
@@ -300,6 +301,8 @@ class Gateway:
                     req.headers["authorization"] = "Bearer " + key
                 for key, value in route.get("headers", {}).items():
                     req.headers[key] = value
+                if route.get("confirm_tools"):
+                    flow.metadata["fen_confirm"] = list(route["confirm_tools"])
             else:
                 self.deny(flow, "Unknown gateway route", 404)
                 return
@@ -329,16 +332,87 @@ class Gateway:
             self.deny(flow, "Upstream blocked by monitor policy")
             return
         self.active[flow.id] = flow
-        req.stream = self.body_tap(self.start_llm(flow, kind), 'request', req) if kind and not websocket else True
+        if flow.metadata.get("fen_confirm"):
+            req.stream = False  # Buffer the JSON-RPC body so request() can inspect tools/call.
+        else:
+            req.stream = self.body_tap(self.start_llm(flow, kind), 'request', req) if kind and not websocket else True
 
     @fail_closed
-    def request(self, flow):
+    async def request(self, flow):
         # Covers non-streamed synthetic/replayed bodies as well as normal EOF.
         capture = self.llm_calls.get(flow.id)
         if capture and capture.data['request'] is None and flow.request.raw_content:
             capture.request(flow.request.raw_content[:LLM['PAYLOAD_LIMIT']],
                             flow.request.headers.get('content-encoding', ''),
                             len(flow.request.raw_content) > LLM['PAYLOAD_LIMIT'])
+        if flow.metadata.get("fen_confirm") and not flow.response:
+            await self.confirm(flow)
+
+    async def confirm(self, flow):
+        """Ask the run's approver before forwarding a tools/call for a route's confirm_tools.
+
+        The agent can't skip this: it runs in the gateway, after authentication and before the MCP's
+        credential is used. Anything unclear (bad JSON, batches, no approver) is refused.
+        """
+        names = set(flow.metadata["fen_confirm"])
+        try:
+            raw = flow.request.get_content(strict=False) or b""
+        except ValueError:
+            raw = None
+        if raw == b"":
+            return
+        try:
+            body = json.loads(raw) if raw is not None else None
+        except ValueError:
+            body = None
+        if not isinstance(body, (dict, list)):
+            self.deny(flow, "MCP request body must be JSON", 400)
+            return
+        messages = body if isinstance(body, list) else [body]
+        calls = [m for m in messages if isinstance(m, dict) and m.get("method") == "tools/call"
+                 and isinstance(m.get("params"), dict) and m["params"].get("name") in names]
+        if not calls:
+            return
+        if isinstance(body, list):
+            self.deny(flow, "Tools that need confirmation can't be called in a JSON-RPC batch", 400)
+            return
+        call = calls[0]
+        mcp, tool = flow.metadata.get("fen_mcp"), call["params"]["name"]
+        arguments = call["params"].get("arguments")
+        arguments = arguments if isinstance(arguments, dict) else {}
+        decision = await self.ask_approver(flow, {"tool_name": f"mcp__{mcp}__{tool}", "tool_input": arguments,
+                                                  "mcp_server": mcp, "permission_mode": "mcp_confirmation"})
+        allowed = decision.get("behavior") == "allow"
+        self.log(flow, "mcp_confirmation", mcp=mcp, mcp_tool=tool, behavior="allow" if allowed else "deny")
+        if allowed:
+            return
+        message = decision.get("message") or "Denied"
+        result = {"isError": True, "content": [{"type": "text", "text": f"Not run: this tool needs a person's confirmation. {message}"}]}
+        flow.response = http.Response.make(200, json.dumps({"jsonrpc": "2.0", "id": call.get("id"), "result": result}),
+                                           {"content-type": "application/json", "cache-control": "no-store"})
+
+    async def ask_approver(self, flow, request):
+        run_id = (flow.metadata.get("fen_client") or {}).get("run_id") or ""
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", run_id) or run_id.startswith("."):
+            return {"behavior": "deny", "message": "Unknown run."}
+        path = self.approvals / (run_id + ".sock")
+        if not path.exists():
+            return {"behavior": "deny", "message": "This run has no approver to ask."}
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(path), limit=1 << 20), 10)
+            try:
+                writer.write(json.dumps(request).encode() + b"\n")
+                await writer.drain()
+                line = await asyncio.wait_for(reader.readline(), 3700)
+            finally:
+                writer.close()
+            response = json.loads(line)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            return {"behavior": "deny", "message": "The approver could not be reached."}
+        if not isinstance(response, dict) or not response.get("ok") or not isinstance(response.get("result"), dict):
+            error = response.get("error") if isinstance(response, dict) else None
+            return {"behavior": "deny", "message": str(error or "The approver gave no decision.")[:200]}
+        return response["result"]
 
     @fail_closed
     def responseheaders(self, flow):

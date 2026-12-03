@@ -248,5 +248,74 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SystemExit):await self.g.requestheaders(f)
             stop.assert_called_once_with(70)
 
+    async def confirm_setup(self, reply=None):
+        """gmail's drive_trash_file needs confirmation; a fake approver answers `reply` (None: no approver)."""
+        self.g.config['mcps']['gmail']['confirm_tools'] = ['drive_trash_file']
+        self.g.approvals = Path(self.temp.name) / 'approvals'
+        self.g.approvals.mkdir(exist_ok=True)
+        self.asked = []
+        if reply is None:
+            return
+        async def serve(reader, writer):
+            self.asked.append(json.loads(await reader.readline()))
+            writer.write(json.dumps(reply).encode() + b'\n'); await writer.drain(); writer.close()
+        server = await asyncio.start_unix_server(serve, str(self.g.approvals / 'run-a.sock'))
+        self.addAsyncCleanup(self._close, server)
+
+    async def _close(self, server):
+        server.close(); await server.wait_closed()
+
+    async def mcp_call(self, body):
+        f = self.flow('/mcp/gmail')
+        f.request.content = body if isinstance(body, bytes) else json.dumps(body).encode()
+        await self.g.requestheaders(f)
+        self.assertIsNone(f.response)
+        self.assertFalse(f.request.stream)
+        await self.g.request(f)
+        return f
+
+    def trash(self, id=7):
+        return {'jsonrpc': '2.0', 'id': id, 'method': 'tools/call',
+                'params': {'name': 'drive_trash_file', 'arguments': {'file_id_or_url': 'abc'}}}
+
+    async def test_confirm_tool_is_forwarded_only_after_the_approver_allows(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'allow'}})
+        f = await self.mcp_call(self.trash())
+        self.assertIsNone(f.response)
+        self.assertEqual(f.request.headers['authorization'], 'Bearer gmail-secret')
+        self.assertEqual(self.asked, [{'tool_name': 'mcp__gmail__drive_trash_file', 'tool_input': {'file_id_or_url': 'abc'},
+                                       'mcp_server': 'gmail', 'permission_mode': 'mcp_confirmation'}])
+        self.assertIn('"mcp_confirmation"', self.output.getvalue())
+
+    async def test_denied_confirmation_answers_with_a_tool_error_and_never_forwards(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'deny', 'message': 'Declined in Slack.'}})
+        f = await self.mcp_call(self.trash(9))
+        reply = json.loads(f.response.content)
+        self.assertEqual((f.response.status_code, reply['id'], reply['result']['isError']), (200, 9, True))
+        self.assertIn('Declined in Slack.', reply['result']['content'][0]['text'])
+
+    async def test_confirmation_fails_closed(self):
+        await self.confirm_setup(None)
+        f = await self.mcp_call(self.trash())
+        self.assertIn('no approver', f.response.text)
+        await self.confirm_setup({'ok': False, 'error': 'Approver unavailable: timeout'})
+        f = await self.mcp_call(self.trash())
+        self.assertIn('Approver unavailable', f.response.text)
+        for body in (b'not json', [self.trash(1), self.trash(2)]):
+            f = await self.mcp_call(body)
+            self.assertEqual(f.response.status_code, 400)
+
+    async def test_other_tools_and_messages_skip_confirmation(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'deny'}})
+        for body in ({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'drive_list_folder', 'arguments': {}}},
+                     {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'}, b''):
+            f = await self.mcp_call(body)
+            self.assertIsNone(f.response)
+        self.assertEqual(self.asked, [])
+
+    async def test_routes_without_confirm_tools_still_stream(self):
+        f = self.flow('/mcp/gmail')
+        await self.g.requestheaders(f)
+        self.assertTrue(f.request.stream)
 
 if __name__=='__main__':unittest.main()
