@@ -47,7 +47,8 @@ class Server(BaseHTTPRequestHandler):
             result = {'tools': [{'name': 'list_records', 'inputSchema': {'type': 'object', 'properties': {'table': {'type': 'string'}}},
                                  'outputSchema': {'type': 'object'}},
                                 {'name': 'small', 'inputSchema': {'type': 'object', 'properties': {
-                                    'body': {'type': 'string'}, 'records': {'type': 'array'}, 'table': {'type': 'string'}}}},
+                                    'body': {'type': 'string'}, 'records': {'type': 'array'}, 'table': {'type': 'string'},
+                                    'content': {'type': 'string', 'contentEncoding': 'base64'}}}},
                                 {'name': 'export', 'inputSchema': {'type': 'object', 'properties': {'save_to': {'type': 'string'}}}}]}
         else:
             name = params['name']
@@ -179,6 +180,19 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(forwarded['params']['arguments'], {
             'table': 'People', 'records': records, 'body': '{"looks": "like json"}\nbut is a string argument'})
         self.assertFalse(replies[2]['result'].get('isError'))
+
+    def test_read_from_base64_encodes_binary_files_for_base64_arguments(self):
+        pdf = b'%PDF-1.7\n\xff\xfe\x00binary'
+        (self.workspace / 'waiver.pdf').write_bytes(pdf)
+        listing = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        replies, _ = self.run_bridge(listing, self.call(2, 'small', read_from={'content': 'waiver.pdf'}),
+                                     self.call(3, 'small', read_from={'body': 'waiver.pdf'}))
+        forwarded = [m for m, _ in Server.seen if isinstance(m, dict) and m.get('method') == 'tools/call']
+        self.assertEqual(forwarded[0]['params']['arguments'], {'content': base64.b64encode(pdf).decode()})
+        self.assertFalse(replies[2]['result'].get('isError'))
+        self.assertEqual(len(forwarded), 1)  # A plain string argument still refuses binary data.
+        self.assertTrue(replies[3]['result']['isError'])
+        self.assertIn('not UTF-8 text', self.text(replies[3]))
 
     def test_read_from_errors_do_not_call_the_tool(self):
         (self.workspace / 'bad.json').write_text('not json')
