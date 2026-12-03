@@ -89,13 +89,13 @@ class ApproverTests(unittest.TestCase):
 
 
 class EntrypointTests(unittest.TestCase):
-    def command(self, config):
+    def command(self, config, agent="claude"):
         directory = Path(tempfile.mkdtemp())
         (directory / "client.json").write_text(json.dumps(config))
         real = Path.read_text
         def read_text(path, *a, **k):
             return real(directory / "client.json") if str(path) == "/run/fen/client.json" else real(path, *a, **k)
-        with patch.dict(os.environ, {"FEN_AGENT": "claude"}), patch.object(Path, "read_text", read_text), \
+        with patch.dict(os.environ, {"FEN_AGENT": agent}), patch.object(Path, "read_text", read_text), \
                 patch.object(os, "execvp") as execvp, patch.object(sys, "argv", ["entrypoint", "-p", "hi"]):
             runpy.run_path(str(ROOT / "images/entrypoint.py"))
         return execvp.call_args.args[1]
@@ -106,6 +106,10 @@ class EntrypointTests(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", argv)
         self.assertEqual(argv[-2:], ["-p", "hi"])
         self.assertIn("--dangerously-skip-permissions", self.command({}))
+
+    def test_antigravity_auto_keeps_its_own_prompts(self):
+        self.assertEqual(self.command({"auto": True}, "antigravity"), ["agy", "-p", "hi"])
+        self.assertEqual(self.command({}, "antigravity"), ["agy", "--dangerously-skip-permissions", "-p", "hi"])
 
     def test_settings_register_the_permission_hook(self):
         settings = json.loads((ROOT / "images/auto-settings.json").read_text())
@@ -156,8 +160,10 @@ class FlagTests(unittest.TestCase):
     def test_approver_needs_auto_and_claude(self):
         base = dict(action="run", account=None, changes=[], run_id=None, workspace_pin=None, workspace=None, command=[])
         with patch.dict(os.environ, {"SUDO_UID": "1000"}):
-            with self.assertRaisesRegex(ValueError, "claude only"):
+            with self.assertRaisesRegex(ValueError, "claude and antigravity only"):
                 fen.run_agent(argparse.Namespace(tool="codex", auto=True, approver=None, **base))
+            with self.assertRaisesRegex(ValueError, "--approver is supported for claude only"):
+                fen.run_agent(argparse.Namespace(tool="antigravity", auto=True, approver=Path("/tmp/x"), **base))
             with self.assertRaisesRegex(ValueError, "requires --auto"):
                 fen.run_agent(argparse.Namespace(tool="claude", auto=False, approver=Path("/tmp/x"), **base))
 

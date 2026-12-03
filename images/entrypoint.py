@@ -23,7 +23,9 @@ if tool == 'codex':
             command += ['-c', f'mcp_servers.{name}.{key}={value}']
 elif tool == 'antigravity':
     # MCPs: ~/.gemini/config/mcp_config.json links to /run/fen/mcp.json (scripts/fen.py prepare_login_dirs).
-    command = ['agy', '--dangerously-skip-permissions']
+    # --auto keeps Antigravity's own permission prompts, for a client that answers them (`agy acp` sends them as
+    # session/request_permission). Headless -p runs can't answer them and deny instead.
+    command = ['agy'] if config.get('auto') else ['agy', '--dangerously-skip-permissions']
 else:
     # --mcp-config is variadic. A following boolean option must terminate it
     # before positional prompts or subcommands such as "auth login".
