@@ -32,8 +32,9 @@ READ_FROM = {
     'type': 'object',
     'additionalProperties': {'type': 'string'},
     'description': ('Fen: fill arguments from files (under /workspace or /tmp), for example '
-                    '{"records": "/workspace/records.json"}. A file for a string argument is used as text; '
-                    'others are parsed as JSON. Do not also pass those arguments directly.'),
+                    '{"records": "/workspace/records.json"}. A file for a string argument is used as text, '
+                    'or base64-encoded when the argument is base64 (binary uploads); others are parsed as JSON. '
+                    'Do not also pass those arguments directly.'),
 }
 
 
@@ -198,6 +199,9 @@ class Bridge:
             total += len(data)
             if total > LIMIT:
                 raise ValueError('read_from files exceed 32 MiB')
+            if (properties.get(name) or {}).get('contentEncoding') == 'base64':
+                values[name] = base64.b64encode(data).decode()  # Binary upload: send the file's bytes.
+                continue
             try:
                 text = data.decode()
             except UnicodeDecodeError:
