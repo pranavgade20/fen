@@ -169,6 +169,19 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual((self.workspace / 'shots/screenshot-1.png').read_bytes(), PNG)
         self.assertEqual([item['type'] for item in replies[4]['result']['content']], ['text'])
 
+    def test_responses_may_exceed_the_request_limit(self):
+        # Downloads (e.g. Slack files up to 100 MB) come back as base64 blobs well over the 32 MiB request limit.
+        limits = bridge.LIMIT, bridge.RESPONSE_LIMIT
+        try:
+            bridge.LIMIT = 1000
+            replies, _ = self.run_bridge(self.call(1, 'list_records', table='People'))
+            self.assertIn('JSON array of 200 items', self.text(replies[1]))
+            bridge.RESPONSE_LIMIT = 1000
+            replies, _ = self.run_bridge(self.call(2, 'list_records', table='People'))
+            self.assertIn('exceeds 160 MiB', json.dumps(replies[2]))
+        finally:
+            bridge.LIMIT, bridge.RESPONSE_LIMIT = limits
+
     def test_read_from_fills_arguments_from_files(self):
         records = [{'fields': {'Name': f'Person {i}'}} for i in range(500)]
         (self.workspace / 'records.json').write_text(json.dumps(records))
