@@ -19,7 +19,9 @@ import sys
 import threading
 
 CONFIG = Path('/run/fen/client.json')
-LIMIT = 32 * 1024 * 1024
+LIMIT = 32 * 1024 * 1024  # requests and read_from files
+# Responses may carry a file as a base64 resource blob, which is saved to disk (e.g. Slack's 100 MB downloads).
+RESPONSE_LIMIT = 160 * 1024 * 1024
 INLINE_LIMIT = 20_000  # characters of text a result may return before it is saved
 PREVIEW_LINES, PREVIEW_CHARS = 20, 2000
 SAVE_TO = {
@@ -129,9 +131,9 @@ class Bridge:
             if 'text/event-stream' in kind:
                 yield from events(response)
             elif response.status not in (202, 204):
-                body = response.read(LIMIT + 1)
-                if len(body) > LIMIT:
-                    raise ValueError('MCP response exceeds 32 MiB')
+                body = response.read(RESPONSE_LIMIT + 1)
+                if len(body) > RESPONSE_LIMIT:
+                    raise ValueError('MCP response exceeds 160 MiB')
                 if body.strip():
                     value = json.loads(body)
                     yield from value if isinstance(value, list) else [value]
@@ -289,9 +291,9 @@ class Bridge:
 def events(response):
     data = []
     while True:
-        line = response.readline(LIMIT + 1)
-        if len(line) > LIMIT:
-            raise ValueError('MCP event exceeds 32 MiB')
+        line = response.readline(RESPONSE_LIMIT + 1)
+        if len(line) > RESPONSE_LIMIT:
+            raise ValueError('MCP event exceeds 160 MiB')
         line = line.decode().rstrip('\r\n') if line else None
         if line is None or line == '':
             if data:
