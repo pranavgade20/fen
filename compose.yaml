@@ -97,6 +97,7 @@ services:
       GMAIL_ENABLE_SEND: "false"
       DOCS_ENABLE_WRITE: "true"
       SHEETS_ENABLE_WRITE: "true"
+      FORMS_ENABLE_WRITE: "true"
       DRIVE_ENABLE_WRITE: "true"
       DRIVE_ENABLE_TRASH: "true"  # only behind the gateway's confirm_tools (scripts/fen.py)
       CALENDAR_ENABLE_WRITE: "false"
