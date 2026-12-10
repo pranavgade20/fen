@@ -8,7 +8,7 @@ import {createServer, newCache} from './dist/src/server.js';
 
 const config = await loadConfig();
 const writes = [...(config.enablePost ? WRITE_METHODS.post : []), ...(config.enableReact ? WRITE_METHODS.react : []),
-  ...(config.enableUpload ? WRITE_METHODS.upload : [])];
+  ...(config.enableUpload ? WRITE_METHODS.upload : []), ...(config.enableChannels ? WRITE_METHODS.channels ?? [] : [])];
 const client = new SlackClient(config.token, {writes});
 const cache = newCache();
 const log = event => console.error(JSON.stringify({time:new Date().toISOString(), event:'slack_read', ...event}));

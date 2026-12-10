@@ -153,11 +153,12 @@ services:
     environment:
       <<: *proxy
       SLACK_TOKEN_FILE: /credentials/token
-      # Every channel the bot has been invited to, read-only.
+      # Every channel the bot has been invited to. Write tools only behind the gateway's confirm_tools (scripts/fen.py).
       SLACK_READ_CHANNELS: "*"
       SLACK_ENABLE_POST: "false"
       SLACK_ENABLE_REACT: "false"
       SLACK_ENABLE_UPLOAD: "false"
+      SLACK_ENABLE_CHANNELS: "true"  # create channels, set purpose/topic, add existing members
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_STATE:-/var/lib/fen}/services/slack/tls:/tls:ro
