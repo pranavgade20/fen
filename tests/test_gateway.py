@@ -21,7 +21,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.temp=tempfile.TemporaryDirectory()
         self.output=io.StringIO()
         log=logging.getLogger(self.id());log.handlers=[logging.StreamHandler(self.output)];log.setLevel(logging.INFO)
-        cfg={'clients':{'172.30.80.20':{'name':'a','run_id':'run-a','tool':'codex','role':'agent','browser_ip':'172.30.80.100','mcps':['playwright','gmail']},
+        cfg={'clients':{'172.30.80.20':{'name':'a','run_id':'run-a','tool':'codex','role':'agent','browsers':{'playwright':'172.30.80.100'},'mcps':['playwright','gmail']},
                         '172.30.80.100':{'name':'a','run_id':'run-a','tool':'codex','role':'browser'}},
              'mcps':{'gmail':{'host':'172.30.80.3','port':8443,'scheme':'https','path':'/mcp','internal':True,'secret':'gmail-mcp-key'}}}
         self.g=gateway.Gateway(cfg,log);self.g.secrets=Path(self.temp.name)
@@ -110,6 +110,18 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_mcp_browser_selected_from_network_identity(self):
         f=self.flow('/mcp/playwright');await self.g.requestheaders(f)
         self.assertEqual((f.request.host,f.request.port),('172.30.80.100',8931));self.assertNotIn('authorization',f.request.headers)
+
+    async def test_mcp_instances_route_to_their_own_browser_or_base_service(self):
+        client = self.g.clients['172.30.80.20']
+        client['mcps'] += ['playwright_2', 'playwright_3', 'gmail_2']
+        client['browsers']['playwright_2'] = '172.30.80.192'
+        client['instances'] = {'playwright_2': 'playwright', 'playwright_3': 'playwright', 'gmail_2': 'gmail'}
+        f=self.flow('/mcp/playwright_2');await self.g.requestheaders(f)
+        self.assertEqual((f.request.host,f.request.port),('172.30.80.192',8931))
+        f=self.flow('/mcp/gmail_2');await self.g.requestheaders(f)
+        self.assertEqual((f.request.host,f.request.headers['authorization']),('172.30.80.3','Bearer gmail-secret'))
+        f=self.flow('/mcp/playwright_3');await self.g.requestheaders(f)  # granted, but its browser is not up
+        self.assertEqual(f.response.status_code,404)
 
     async def test_unknown_mcp_cannot_route(self):
         f=self.flow('/mcp/../../gmail');await self.g.requestheaders(f);self.assertEqual(f.response.status_code,403)
@@ -317,5 +329,135 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         f = self.flow('/mcp/gmail')
         await self.g.requestheaders(f)
         self.assertTrue(f.request.stream)
+
+class SSHRelayTests(unittest.IsolatedAsyncioTestCase):
+    """The SSH relay, with a local echo server standing in for the granted host."""
+
+    async def asyncSetUp(self):
+        self.output=io.StringIO()
+        log=logging.getLogger(self.id());log.handlers=[logging.StreamHandler(self.output)];log.setLevel(logging.INFO)
+        self.client={'name':'a','run_id':'run-a','tool':'codex','role':'agent','mcps':[],'ssh':['example.com:22','box.example.com:2222']}
+        self.g=gateway.Gateway({'clients':{'127.0.0.1':self.client},'mcps':{}},log)
+        self.g.public_address=AsyncMock(return_value='8.8.8.8')
+        async def echo(reader,writer):
+            while data:=await reader.read(65536):
+                writer.write(data);await writer.drain()
+            writer.close()
+        self.upstream=await asyncio.start_server(echo,'127.0.0.1',0)
+        self.relay=await asyncio.start_server(self.g.ssh_tunnel,'127.0.0.1',0)
+        self.dialed=[]
+        real=asyncio.open_connection
+        async def dial(host,port):
+            self.dialed.append((host,port))
+            return await real('127.0.0.1',self.upstream.sockets[0].getsockname()[1])
+        self.real_open=real
+        patcher=patch.object(gateway.asyncio,'open_connection',side_effect=dial);patcher.start();self.addCleanup(patcher.stop)
+
+    async def asyncTearDown(self):
+        for server in (self.relay,self.upstream):
+            server.close()
+
+    async def connect(self,target):
+        reader,writer=await self.real_open('127.0.0.1',self.relay.sockets[0].getsockname()[1])
+        writer.write(b'CONNECT '+target.encode()+b' HTTP/1.1\r\nHost: '+target.encode()+b'\r\n\r\n')
+        head=await reader.readuntil(b'\r\n\r\n')
+        return reader,writer,head
+
+    def events(self):
+        return [json.loads(line) for line in self.output.getvalue().splitlines()]
+
+    async def test_granted_host_relays_bytes_to_the_checked_address_and_audits_totals(self):
+        reader,writer,head=await self.connect('Example.com:22')
+        self.assertTrue(head.startswith(b'HTTP/1.1 200'))
+        writer.write(b'SSH-2.0-test\r\n');await writer.drain()
+        self.assertEqual(await reader.readexactly(14),b'SSH-2.0-test\r\n')
+        self.assertEqual(self.dialed,[('8.8.8.8',22)])  # resolved once; DNS cannot rebind afterwards
+        writer.write_eof()
+        self.assertEqual(await reader.read(),b'')
+        writer.close()
+        for _ in range(100):
+            if any(e['event']=='tunnel_end' for e in self.events()):break
+            await asyncio.sleep(0.01)
+        end=next(e for e in self.events() if e['event']=='tunnel_end')
+        self.assertEqual((end['sent'],end['received'],end['run_id']),(14,14,'run-a'))
+        connect=next(e for e in self.events() if e['event']=='connect')
+        self.assertEqual((connect['lane'],connect['host'],connect['port']),('ssh','example.com',22))
+        self.assertEqual(self.g.tunnels,{})
+
+    async def test_grants_carry_their_own_port(self):
+        reader,writer,head=await self.connect('box.example.com:2222')
+        self.assertTrue(head.startswith(b'HTTP/1.1 200'))
+        writer.close()
+        self.assertEqual(self.dialed,[('8.8.8.8',2222)])
+        reader,writer,head=await self.connect('box.example.com:22')  # same host, ungranted port
+        self.assertTrue(head.startswith(b'HTTP/1.1 403'))
+        writer.close()
+
+    async def test_ssh_capability_reaches_any_public_host_until_dropped(self):
+        self.client['ssh_any']=True
+        reader,writer,head=await self.connect('anything.example.org:2200')
+        self.assertTrue(head.startswith(b'HTTP/1.1 200'))
+        self.assertEqual(self.dialed,[('8.8.8.8',2200)])
+        self.client['ssh_any']=False
+        self.g.revoke_tunnels()
+        self.assertEqual(await asyncio.wait_for(reader.read(),2),b'')
+        writer.close()
+        self.client['ssh_any']=True
+        self.g.public_address.side_effect=ValueError('private')  # still public destinations only
+        reader,writer,head=await self.connect('internal.example:22')
+        self.assertTrue(head.startswith(b'HTTP/1.1 403'))
+        writer.close()
+
+    async def test_ungranted_hosts_ports_roles_and_private_addresses_are_refused(self):
+        for target,setup in (('other.example:22',None),('example.com:2222',None),
+                             ('example.com:22',lambda:self.client.update(role='browser')),
+                             ('example.com:22',lambda:self.g.public_address.configure_mock(side_effect=ValueError('private')))):
+            if setup:setup()
+            reader,writer,head=await self.connect(target)
+            self.assertTrue(head.startswith(b'HTTP/1.1 403'),target)
+            self.assertIn('error',json.loads(await reader.read()))
+            writer.close()
+        self.assertEqual(self.dialed,[])
+        self.assertEqual(sum(e['event']=='denied' for e in self.events()),4)
+
+    async def test_ssh_networks_open_private_ranges_to_ssh_only(self):
+        check=gateway.Gateway.public_address.__get__(self.g)
+        with self.assertRaises(ValueError):
+            await check('100.115.194.124',22)
+        self.assertEqual(await check('100.115.194.124',22,['100.64.0.0/10']),'100.115.194.124')
+        self.g.config['blocked_networks']=['100.115.0.0/16']  # an explicit block still wins
+        with self.assertRaises(ValueError):
+            await check('100.115.194.124',22,['100.64.0.0/10'])
+        self.g.config['blocked_networks']=[]
+        self.g.config['ssh_networks']=['100.64.0.0/10']
+        self.client['ssh_any']=True
+        reader,writer,head=await self.connect('100.115.194.124:22')
+        self.assertEqual(self.g.public_address.call_args.args,('100.115.194.124',22,['100.64.0.0/10']))
+        writer.close()
+
+    async def test_blocked_run_is_refused(self):
+        self.g.policy['blocked_runs']=['run-a']
+        reader,writer,head=await self.connect('example.com:22')
+        self.assertIn(b'Blocked by monitor policy',await reader.read())
+        writer.close()
+
+    async def test_dropping_the_grant_or_blocking_the_host_closes_open_tunnels(self):
+        for revoke in (lambda:self.client.update(ssh=[]),lambda:self.g.policy.update(blocked_hosts=['example.com'])):
+            self.client['ssh']=['example.com:22'];self.g.policy['blocked_hosts']=[]
+            reader,writer,head=await self.connect('example.com:22')
+            writer.write(b'x');await writer.drain()
+            self.assertEqual(await reader.readexactly(1),b'x')
+            revoke()
+            self.g.revoke_tunnels()
+            self.assertEqual(await asyncio.wait_for(reader.read(),2),b'')
+            writer.close()
+        self.assertEqual(sum(e['event']=='terminated' for e in self.events()),2)
+
+    async def test_malformed_request_is_rejected(self):
+        reader,writer=await self.real_open('127.0.0.1',self.relay.sockets[0].getsockname()[1])
+        writer.write(b'GET / HTTP/1.1\r\n\r\n')
+        self.assertTrue((await reader.read()).startswith(b'HTTP/1.1 400'))
+        writer.close()
+
 
 if __name__=='__main__':unittest.main()

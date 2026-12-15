@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 import errno
 import fcntl
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -28,6 +29,7 @@ import time
 import tomllib
 import uuid
 from urllib.parse import urlsplit
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / "host.json"
@@ -45,8 +47,13 @@ MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmai
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
 # Text settings; slack_mcp_source applies at the next fen build and fen up.
-TEXT_OPTIONS = {"slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from"}
+TEXT_OPTIONS = {"slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from",
+                "ssh_networks": "Private IPv4 ranges SSH grants may reach, comma-separated (100.64.0.0/10 for Tailscale)"}
 SHARED_BROWSER = "fen-browser-shared"
+# NAME_1 to NAME_9 grant further copies of an MCP; each playwright_N has its own browser.
+INSTANCE = re.compile(r"(.+)_([1-9])")
+SSH_ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,252}")
+SSH_HOST = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 # On macOS this is Docker Desktop's socket inside its VM, not a host path.
 DOCKER_SOCKET = Path("/var/run/docker.sock")
 CA_BUNDLE = Path("/etc/ssl/cert.pem" if MACOS else "/etc/ssl/certs/ca-certificates.crt")
@@ -96,7 +103,7 @@ def capability_options(parser):
     for name, short in (("add", "a"), ("drop", "d")):
         parser.add_argument("--" + name, "-" + short, dest="changes", action=CapabilityChange,
                             metavar="CAP", help=name.capitalize() +
-                            " docker, github, or mcp:NAME (repeatable; applied in order)")
+                            " docker, github, ssh, ssh:NAME, or mcp:NAME (repeatable; applied in order)")
 
 
 def capabilities(record):
@@ -108,23 +115,51 @@ def select_capabilities(changes, current=None, allowed=None):
     if not isinstance(changes, (list, tuple)) or len(changes) > 128:
         raise ValueError("Expected a list of capability changes (at most 128)")
     custom = custom_mcps()
-    available = {"mcp:" + name for name in [*enabled_mcps(), *custom]} | {"docker", "github"}
+    available = {"mcp:" + name for name in [*enabled_mcps(), *custom]} | {"docker", "github", "ssh"}
     known = available | {"mcp:" + name for name in MCP_NAMES}
+    names = {name[4:] for name in known if name.startswith("mcp:")}
     for change in changes:
         if not isinstance(change, (list, tuple)) or len(change) != 2:
             raise ValueError("Expected add/drop capability pairs")
         action, name = change
-        if action not in ("add", "drop") or not isinstance(name, str) or name not in known | set(current or []):
+        alias = ssh_alias(name)
+        if alias:
+            name = "ssh:" + alias
+        base = capability_base(name, names) if isinstance(name, str) else None
+        if action not in ("add", "drop") or not isinstance(name, str) or (
+                base not in known and not alias and name not in set(current or [])):
             raise ValueError("Unknown capability change: " + str(change))
         if action == "add":
-            if allowed is not None and name not in allowed:
-                raise ValueError("Manager has not been granted " + name)
-            if name not in available:
+            if allowed is not None and name not in allowed and base not in allowed:
+                raise ValueError("Manager has not been granted " + base)
+            if base not in available and not alias:
                 raise ValueError(name + " is not configured on this host; configure its credentials first")
             selected.add(name)
         else:
             selected.discard(name)
     return sorted(selected)
+
+
+def mcp_base(name, names):
+    """Return the MCP that an instance name such as playwright_2 copies, or the name itself."""
+    match = INSTANCE.fullmatch(name)
+    return match[1] if name not in names and match and match[1] in names else name
+
+
+def capability_base(name, names):
+    return "mcp:" + mcp_base(name[4:], names) if name.startswith("mcp:") else name
+
+
+def ssh_alias(name):
+    """Return the ~/.ssh/config Host (or plain hostname) an ssh:NAME capability names, or None."""
+    if not isinstance(name, str) or not name.startswith("ssh:"):
+        return None
+    alias = name[4:].lower().rstrip(".")
+    return alias if SSH_ALIAS.fullmatch(alias) else None
+
+
+def ssh_aliases(selected):
+    return sorted(alias for name in selected if (alias := ssh_alias(name)))
 
 
 def capability_flags(changes):
@@ -194,6 +229,9 @@ def start_session(args):
     name = "fen-" + run_id
     pin = getattr(args, "workspace_pin", None)
     workspace = Path("/") if pin else (args.workspace or Path.cwd()).resolve()
+    if not pin:
+        # Check here too: an error inside the new session vanishes when it closes.
+        validate_workspace(workspace, Path.home(), os.getuid())
     workspace_args = ["--workspace-pin", pin] if pin else ["--workspace", workspace]
     invocation = [*([] if MACOS else ["sudo"]), *controller_args([args.action, "--foreground",
                                            "--run-id", run_id, "--backend", backend, *workspace_args,
@@ -313,19 +351,21 @@ def session_run(name):
     return sessions[int(name) - 1]["name"].removeprefix("fen-")
 
 
-def browser_container(run_id):
+def browser_container(run_id, name="playwright"):
     record = active_run(run_id)
-    if "mcp:playwright" not in capabilities(record):
-        raise ValueError("This run has no browser; grant one with fen patch -a mcp:playwright " + record["run_id"])
+    if "mcp:" + name not in capabilities(record) or mcp_base(name, {"playwright"}) != "playwright":
+        raise ValueError(f"This run has no {name} browser; grant one with fen patch -a mcp:{name} " + record["run_id"])
+    if name != "playwright":
+        return record["browsers"][name]["container"]
     return SHARED_BROWSER if record.get("shared_browser") else record["browser_container"]
 
 
-def view_browser(session, port):
+def view_browser(session, port, name="playwright"):
     # Resolve once: numbers shift as sessions end, but reconnects need this run.
     run_id = session_run(session)
     vnc = runpy.run_path(str(ROOT / "scripts/vnc.py"))
-    files = vnc["novnc"](browser_container(run_id))
-    server, url = vnc["server"](files, lambda: vnc["bridge_command"](browser_container(run_id)), port)
+    files = vnc["novnc"](browser_container(run_id, name))
+    server, url = vnc["server"](files, lambda: vnc["bridge_command"](browser_container(run_id, name)), port)
     with server:
         print(url, flush=True)
         if MACOS:
@@ -333,6 +373,21 @@ def view_browser(session, port):
         else:
             print(f"From another machine: ssh -L {server.server_address[1]}:127.0.0.1:"
                   f"{server.server_address[1]} this host, then open the URL there.", file=sys.stderr)
+        print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
+        server.serve_forever()
+
+
+def forward_port(session, port, local_port):
+    run_id = session_run(session)
+    forward = runpy.run_path(str(ROOT / "scripts/forward.py"))
+    container = active_run(run_id)["agent_container"]
+    server = forward["server"](lambda: forward["bridge_command"](active_run(run_id)["agent_container"], port),
+                               port if local_port is None else local_port)
+    with server:
+        local = server.server_address[1]
+        print(f"http://localhost:{local} -> {container}:{port}", flush=True)
+        if not MACOS:
+            print(f"From another machine: ssh -L {local}:127.0.0.1:{local} this host.", file=sys.stderr)
         print("Press Ctrl-C to stop.", file=sys.stderr, flush=True)
         server.serve_forever()
 
@@ -551,15 +606,18 @@ class VMRelay:
     in the agent. Removing the container closes every relayed connection.
     """
 
-    def __init__(self, run_id, kind, name, upstream, network="none", mounts=(), token=None):
+    def __init__(self, run_id, kind, name, upstream, network="none", mounts=(), token=None, before=None):
         self.container = "fen-" + kind + "-" + run_id
+        relay = ["python3", "/app/socket_relay.py", "/sockets/" + name, upstream]
+        if before:
+            # Start a helper such as ssh-agent, then relay in front of it.
+            relay = ["sh", "-c", before + ' && exec "$@"', "sh", *relay]
         command("docker", "run", "-d", "--rm", "--name", self.container, "--label", "fen.run=" + run_id,
-                "--network", network, "--read-only", "--cap-drop", "ALL", "--cap-add", "CHOWN",
+                "--network", network, "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--cap-add", "CHOWN",
                 "--security-opt", "no-new-privileges:true", "--pids-limit", "64", "--memory", "128m",
                 *(["--env", "FEN_RELAY_TOKEN"] if token else []),
                 *(arg for mount in mounts for arg in ("--volume", mount)),
-                "--volume", socket_volume(run_id) + ":/sockets", "fen-vm:local",
-                "python3", "/app/socket_relay.py", "/sockets/" + name, upstream,
+                "--volume", socket_volume(run_id) + ":/sockets", "fen-vm:local", *relay,
                 # The token stays out of the process list; docker reads it from its environment.
                 env={**os.environ, "FEN_RELAY_TOKEN": token or ""}, stdout=subprocess.DEVNULL)
         end = time.monotonic() + 30
@@ -716,6 +774,181 @@ def prepare_capabilities(selected):
     return github_token() if "github" in selected else None
 
 
+def ssh_key():
+    """Fen's SSH key. It stays on the host; runs use it only through their ssh-agent."""
+    key = private_dir("ssh") / "id_ed25519"
+    if not key.exists():
+        command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "fen@" + socket.gethostname(),
+                "-f", key, stdout=subprocess.DEVNULL)
+    return key
+
+
+def known_host_lines(hosts):
+    """Lines of Fen's known_hosts naming any of these hosts. Hashed entries never match."""
+    path = STATE / "ssh/known_hosts"
+    wanted, lines = set(hosts), []
+    for line in (path.read_text().splitlines() if path.exists() else []):
+        fields = line.split()
+        if fields and fields[0].startswith("@"):
+            fields = fields[1:]  # @cert-authority / @revoked markers
+        if len(fields) >= 3 and not fields[0].startswith("#") and wanted & set(fields[0].lower().split(",")):
+            lines.append(line)
+    return lines
+
+
+DEFAULT_IDENTITIES = {"~/.ssh/id_" + name for name in ("rsa", "ecdsa", "ecdsa_sk", "ed25519", "ed25519_sk", "xmss", "dsa")}
+
+
+def known_hosts_name(host, port):
+    return host if port == 22 else f"[{host}]:{port}"
+
+
+def public_ssh_host(host, port):
+    try:
+        answers = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError("Cannot resolve SSH host " + host) from None
+    blocked = [ipaddress.ip_network(network) for network in CFG.get("blocked_networks", [])]
+    for answer in answers:
+        address = ipaddress.ip_address(answer[4][0])
+        if (not address.is_global and not any(address in network for network in ssh_networks())) or \
+                any(address in network for network in blocked):
+            raise ValueError(host + " resolves to a non-public address; the gateway cannot reach it")
+
+
+def ssh_networks():
+    """Private ranges the operator lets SSH reach, such as a tailnet."""
+    return [ipaddress.ip_network(network) for network in (CFG.get("ssh_networks") or "").split(",") if network]
+
+
+def check_ssh_networks(value):
+    """Refuse ranges that would expose loopback, link-local metadata, Fen's own networks or blocked networks."""
+    forbidden = [ipaddress.ip_network(network) for network in (
+        "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/3",
+        CFG["prefix"] + ".0/24", CFG["egress_prefix"] + ".0/24", *CFG.get("blocked_networks", []))]
+    networks = []
+    for item in filter(None, (part.strip() for part in value.split(","))):
+        try:
+            network = ipaddress.IPv4Network(item)
+        except ValueError:
+            raise ValueError(f"ssh_networks: {item} is not an IPv4 network such as 100.64.0.0/10") from None
+        clash = next((other for other in forbidden if network.overlaps(other)), None)
+        if clash:
+            raise ValueError(f"ssh_networks: {network} overlaps {clash}, which SSH must not reach")
+        networks.append(str(network))
+    return ",".join(networks)
+
+
+def resolve_ssh(alias):
+    """Connect the way the operator's own `ssh ALIAS` would: ~/.ssh/config, as applied by ssh -G."""
+    try:
+        output = operator_command("ssh", "-G", alias, capture_output=True, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("Cannot read the SSH configuration for " + alias) from None
+    options = {}
+    for line in output.splitlines():
+        key, _, value = line.partition(" ")
+        options.setdefault(key.lower(), []).append(value)
+    option = lambda key: options.get(key, [""])[0]
+    if option("proxyjump") not in ("", "none") or option("proxycommand") not in ("", "none"):
+        raise ValueError(alias + " uses ProxyJump or ProxyCommand, which Fen does not support")
+    host, port = option("hostname").lower().rstrip("."), int(option("port") or 22)
+    if not SSH_HOST.fullmatch(host) or not 0 < port < 65536:
+        raise ValueError(f"{alias} resolves to an unsupported address: {host}:{port}")
+    public_ssh_host(host, port)
+    home = CFG.get("home", str(Path.home()))
+    expand = lambda path: home + path[1:] if path.startswith("~/") else path
+    keys, public = [], []
+    for configured in options.get("identityfile", []):
+        path = Path(expand(configured))
+        if not path.is_file():
+            continue
+        derived = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", str(path)], capture_output=True, text=True)
+        if derived.returncode:
+            if configured in DEFAULT_IDENTITIES:
+                continue
+            raise ValueError(f"{path} is passphrase-protected, so Fen cannot load it unattended. Use an unencrypted "
+                             f"key for {alias}, or add Fen's key (fen ssh-key) to the host instead")
+        keys.append(str(path))
+        public.append(" ".join(derived.stdout.split()[:2]))
+    grant = {"host": host, "port": port, "user": option("user"), "keys": keys, "public_keys": public}
+    known = [expand(path) for value in options.get("userknownhostsfile", []) for path in value.split()]
+    pin_host_keys(grant, known, option("hostkeyalias"))
+    return grant
+
+
+def ssh_grants(selected, current, refresh=()):
+    """Resolved ssh:NAME grants. Earlier resolutions are kept unless NAME is in refresh (added again)."""
+    return {alias: current[alias] if alias in current and alias not in refresh else resolve_ssh(alias)
+            for alias in ssh_aliases(selected)}
+
+
+def pin_host_keys(grant, known_files, key_alias=""):
+    """Pin a host's keys on first grant, from the operator's known_hosts or else by scanning.
+
+    Later runs reuse the pinned keys, so a changed host key fails the connection.
+    """
+    ssh_key()
+    path, name = STATE / "ssh/known_hosts", known_hosts_name(grant["host"], grant["port"])
+    with (STATE / "ssh/.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if known_host_lines([name]):
+            return
+        lines = []
+        for lookup in filter(None, (key_alias, name)):
+            for known in known_files:
+                if Path(known).is_file():
+                    found = subprocess.run(["ssh-keygen", "-F", lookup, "-f", known], capture_output=True, text=True).stdout
+                    # Entries may be hashed; rewrite them under the name agents connect with.
+                    lines += [name + " " + " ".join(line.split()[1:3]) for line in found.splitlines()
+                              if line and not line.startswith(("#", "@"))]
+        if not lines:
+            scan = subprocess.run(["ssh-keyscan", "-T", "10", "-p", str(grant["port"]), grant["host"]],
+                                  capture_output=True, text=True).stdout
+            lines = [line for line in scan.splitlines() if line.split()[:1] == [name]]
+        if not lines:
+            raise ValueError(f"Could not read SSH host keys for {name}; add them to {path} yourself")
+        atomic(path, (path.read_text() if path.exists() else "") + "".join(line + "\n" for line in dict.fromkeys(lines)), 0o644)
+
+
+def ssh_key_file(public):
+    return "ssh-key-" + hashlib.sha256(public.encode()).hexdigest()[:16] + ".pub"
+
+
+def ssh_client_config(grants, anywhere=False):
+    """Each granted name connects as the operator's ssh would, offering only its own keys and Fen's.
+
+    With the ssh capability (anywhere), other hosts use the agent's own keys
+    and trust host keys on first use, remembered in the shared home.
+    """
+    if not grants and not anywhere:
+        return ""
+    fen = " ".join(ssh_key().with_suffix(".pub").read_text().split()[:2])
+    blocks = []
+    for alias, grant in sorted(grants.items()):
+        lines = ["Host " + alias, "    HostName " + grant["host"], "    Port " + str(grant["port"])]
+        if grant["user"]:
+            lines.append("    User " + grant["user"])
+        lines += ["    IdentityFile /run/fen/" + ssh_key_file(key) for key in [*grant["public_keys"], fen]]
+        lines.append("    IdentitiesOnly yes")
+        blocks.append("\n".join(lines) + "\n")
+    if anywhere:
+        blocks.append("Host *\n    UserKnownHostsFile ~/.ssh/known_hosts /run/fen/known_hosts\n"
+                      "    StrictHostKeyChecking accept-new\n")
+    return "\n".join(blocks)
+
+
+def open_ssh_ports(ports):
+    """Let the gateway reach these SSH ports. The gateway still checks each run's host and port."""
+    if not ports:
+        return
+    rule = "add element inet fen ssh_ports { " + ", ".join(map(str, sorted(ports, key=str))) + " }\n"
+    if MACOS:
+        vm_nft("-f", "-", input=rule.encode(), stdout=subprocess.DEVNULL)
+    else:
+        command("nft", "-f", "-", input=rule.encode(), stdout=subprocess.DEVNULL)
+
+
 def write_client_config(record):
     directory = STATE / "runs" / record["run_id"] / "config"
     token = (STATE / "secrets/agents" / record["run_id"]).read_text().strip()
@@ -723,10 +956,12 @@ def write_client_config(record):
     # Removing a catalog entry affects future grants. Existing runs retain
     # their snapshot until the operator drops that capability explicitly.
     definitions = {**load(directory.parent / 'custom-mcps.json', {}), **catalog}
-    missing = set(record['mcps']) - set(MCP_NAMES) - set(definitions)
+    # Instances copy the current definition; a snapshot covers one removed from the catalog.
+    bases = {name: mcp_base(name, set(MCP_NAMES) | set(catalog)) for name in record['mcps']}
+    missing = set(bases.values()) - set(MCP_NAMES) - set(definitions)
     if missing:
         raise ValueError('MCP definition missing; restore it or drop its capability: ' + ', '.join(sorted(missing)))
-    custom = {name: definitions[name] for name in record["mcps"] if name in definitions}
+    custom = {name: definitions[bases[name]] for name in record["mcps"] if bases[name] in definitions}
     # The complete snapshot stays outside agent mounts. Only stdio definitions
     # need to enter the agent; remote headers remain with the gateway.
     atomic(directory.parent / "custom-mcps.json", custom)
@@ -734,6 +969,15 @@ def write_client_config(record):
     atomic(directory / "client.json", {"token": token, "mcps": record["mcps"], "servers": local,
            "capabilities": capabilities(record), "manager": record.get("manager", False),
            "auto": record.get("auto", False)}, 0o644)
+    grants = record.get("ssh", {})
+    atomic(directory / "known_hosts", "".join(line + "\n" for line in known_host_lines(
+        [known_hosts_name(grant["host"], grant["port"]) for grant in grants.values()])), 0o644)
+    anywhere = "ssh" in capabilities(record)
+    atomic(directory / "ssh_config", ssh_client_config(grants, anywhere), 0o644)
+    if grants or anywhere:
+        for key in {key for grant in grants.values() for key in grant["public_keys"]} | {
+                " ".join(ssh_key().with_suffix(".pub").read_text().split()[:2])}:
+            atomic(directory / ssh_key_file(key), key + "\n", 0o644)
     adapter = {"command": "python3", "args": ["/usr/local/lib/fen/mcp.py"]}
     servers = {"fen": adapter}
     if record.get('manager'):
@@ -773,15 +1017,79 @@ def docker_relay(record):
     return Relay(STATE / "runs" / record["run_id"] / "config/docker.sock", DOCKER_SOCKET)
 
 
+def ssh_agent_keys(grants):
+    """Fen's key, plus the keys the operator's ssh config names for each granted host."""
+    return (str(ssh_key()), *sorted({key for grant in grants.values() for key in grant["keys"]}))
+
+
+class SSHAgent:
+    """A run's own ssh-agent, reached through a revocable relay.
+
+    Private keys never enter the container. Closing the relay ends every
+    connection to the agent; the network still limits keys to granted hosts.
+    On macOS the agent runs in a helper container inside Docker Desktop's VM.
+    """
+
+    def __init__(self, record):
+        self.keys, self.relay, self.process = (), None, None
+        if MACOS:
+            self.relay = VMRelay(record["run_id"], "ssh", "ssh-agent.sock", "unix:/tmp/agent.sock",
+                                 before="ssh-agent -a /tmp/agent.sock >/dev/null")
+            return
+        directory = STATE / "runs" / record["run_id"]
+        self.path = directory / "ssh-agent.sock"
+        self.path.unlink(missing_ok=True)
+        self.process = subprocess.Popen(["ssh-agent", "-D", "-a", str(self.path)],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end = time.monotonic() + 10
+            while not self.path.exists():
+                if self.process.poll() is not None or time.monotonic() > end:
+                    raise RuntimeError("ssh-agent did not start")
+                time.sleep(0.05)
+            Relay = runpy.run_path(str(ROOT / "scripts/socket_relay.py"))["Relay"]
+            self.relay = Relay(directory / "config/ssh-agent.sock", self.path)
+        except BaseException:
+            self.close()
+            raise
+
+    def ssh_add(self, *args, key=None):
+        if MACOS:
+            command("docker", "exec", "-i", "-e", "SSH_AUTH_SOCK=/tmp/agent.sock", self.relay.container,
+                    "ssh-add", "-q", *args, input=key, stdout=subprocess.DEVNULL)
+        else:
+            command("ssh-add", "-q", *args, input=key, env={**os.environ, "SSH_AUTH_SOCK": str(self.path)},
+                    stdout=subprocess.DEVNULL)
+
+    def load(self, keys):
+        """Hold exactly these private keys, read on the host and passed over stdin."""
+        if keys == self.keys:
+            return
+        self.ssh_add("-D")
+        self.keys = ()
+        for key in keys:
+            self.ssh_add("-", key=Path(key).read_bytes())
+        self.keys = keys
+
+    def close(self):
+        if self.relay:
+            self.relay.close()
+        if self.process:
+            self.process.terminate()
+            self.process.wait()
+            self.path.unlink(missing_ok=True)
+
+
 class Browser:
     """A run's browser container, present only while Playwright is granted."""
 
-    def __init__(self, record):
-        self.container = record["browser_container"]
+    def __init__(self, record, container=None, ip=None):
+        self.container = container or record["browser_container"]
         # The browser mounts no workspace; the path only satisfies Compose interpolation.
         compose("run", "--rm", "-d", "--no-deps", "--name", self.container,
                 "--label", "fen.run=" + record["run_id"], "browser",
-                env=runtime_env(record, record["workspace"]), stdout=subprocess.DEVNULL)
+                env=runtime_env(record, record["workspace"]) | ({"FEN_BROWSER_IP": ip} if ip else {}),
+                stdout=subprocess.DEVNULL)
         try:
             wait_healthy(self.container)
         except BaseException:
@@ -791,6 +1099,54 @@ class Browser:
     def close(self):
         subprocess.run(["docker", "rm", "-f", self.container],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def reserve_browser(record, name):
+    """Reserve an address for a playwright_N browser; .192-.254 are shared by every run."""
+    with locked():
+        registry = load(STATE / "registry.json", {})
+        current = registry.get(record["run_id"])
+        if current is None:
+            raise ValueError("Run is no longer active")
+        browsers = current.setdefault("browsers", {})
+        if name not in browsers:
+            used = {entry["ip"] for run in registry.values() for entry in run.get("browsers", {}).values()}
+            ip = next((ip for ip in (CFG["prefix"] + "." + str(n) for n in range(192, 255)) if ip not in used), None)
+            if ip is None:
+                raise ValueError("Every extra browser address is in use; drop playwright_N from other runs")
+            browsers[name] = {"ip": ip, "container": record["browser_container"] + "-" + name}
+            atomic(STATE / "registry.json", registry)
+            atomic(STATE / "runs" / record["run_id"] / "run.json", current)
+        record["browsers"] = browsers
+        return browsers[name]
+
+
+def release_browser(record, name):
+    with locked():
+        registry = load(STATE / "registry.json", {})
+        current = registry.get(record["run_id"])
+        if current is not None and current.get("browsers", {}).pop(name, None):
+            atomic(STATE / "registry.json", registry)
+            atomic(STATE / "runs" / record["run_id"] / "run.json", current)
+            render_registry()
+        record.get("browsers", {}).pop(name, None)
+
+
+class ExtraBrowser:
+    """A playwright_N browser, holding its address only while it runs."""
+
+    def __init__(self, record, name):
+        self.record, self.name = record, name
+        entry = reserve_browser(record, name)
+        try:
+            self.browser = Browser(record, entry["container"], entry["ip"])
+        except BaseException:
+            release_browser(record, name)
+            raise
+
+    def close(self):
+        self.browser.close()
+        release_browser(self.record, self.name)
 
 
 def shared_browser_ip():
@@ -852,29 +1208,44 @@ def release_shared_browser(run_id):
 
 
 @contextmanager
-def capability_server(record, token=None):
+def capability_server(record, token=None, grants=None):
     directory = STATE / "runs" / record["run_id"]
-    relay = browser = None
+    relay = agent = None
+    browsers = {}  # MCP name -> browser handle
 
-    def apply(selected, credential):
-        nonlocal relay, browser
+    def apply(selected, credential, grants):
+        nonlocal relay, agent
         old = capabilities(record)
-        created = started = None
+        created = created_agent = None
+        started = {}
+        held = agent.keys if agent else ()
         try:
             if "docker" in selected and relay is None:
                 created = docker_relay(record)
-            if "mcp:playwright" in selected and browser is None:
-                started = (SharedBrowser if record.get("shared_browser") else Browser)(record)
+            if "ssh" in selected:
+                open_ssh_ports({"1-65535"})
+            if grants or "ssh" in selected:
+                open_ssh_ports({grant["port"] for grant in grants.values()} - {22})
+                if agent is None:
+                    created_agent = SSHAgent(record)
+                (created_agent or agent).load(ssh_agent_keys(grants))
+            for name in selected:
+                if name in browsers or capability_base(name, {"playwright"}) != "mcp:playwright":
+                    continue
+                if name == "mcp:playwright":
+                    started[name] = (SharedBrowser if record.get("shared_browser") else Browser)(record)
+                else:
+                    started[name] = ExtraBrowser(record, name[4:])
             with locked():
                 registry = load(STATE / "registry.json", {})
                 current = registry.get(record["run_id"])
                 if current is None:
                     raise ValueError("Run is no longer active")
-                updated = {**current, "capabilities": selected,
+                updated = {**current, "capabilities": selected, "ssh": grants,
                            "mcps": [name[4:] for name in selected if name.startswith("mcp:")]}
                 paths = [STATE / "registry.json", STATE / "config/gateway.json", directory / "run.json", directory / "custom-mcps.json",
                          *(directory / "config" / name for name in
-                           ("client.json", "mcp.json", "mcp.toml", "github-token"))]
+                           ("client.json", "mcp.json", "mcp.toml", "github-token", "known_hosts", "ssh_config"))]
                 previous = {path: (path.read_text(), path.stat().st_mode & 0o777, path.stat().st_uid)
                             if path.exists() else None for path in paths}
                 try:
@@ -897,18 +1268,24 @@ def capability_server(record, token=None):
                 record.update(updated)
             if created:
                 relay = created
-            if started:
-                browser = started
+            if created_agent:
+                agent, created_agent = created_agent, None
+            browsers.update(started)
+            started = {}
             if "docker" not in selected and relay:
                 relay.close()
                 relay = None
-            if "mcp:playwright" not in selected and browser:
-                browser.close()
-                browser = None
+            if not grants and "ssh" not in selected and agent:
+                agent.close()
+                agent = None
+            for name in [name for name in browsers if name not in selected]:
+                browsers.pop(name).close()
         except BaseException:
-            for handle in (created, started):
+            for handle in (created, created_agent, *started.values()):
                 if handle:
                     handle.close()
+            if agent and agent.keys != held:
+                agent.load(held)
             raise
         return {"run_id": record["run_id"], "capabilities": selected, "changed": selected != old}
 
@@ -928,14 +1305,16 @@ def capability_server(record, token=None):
         credential = prepare_capabilities(checking)
         if "github" in selected and "github" not in checking:
             credential = (directory / "config/github-token").read_text().strip()
-        return apply(selected, credential)
+        grants = ssh_grants(selected, record.get("ssh", {}), {ssh_alias(name) for name in additions})
+        return apply(selected, credential, grants)
 
     try:
-        apply(capabilities(record), token)
+        apply(capabilities(record), token,
+              ssh_grants(capabilities(record), record.get("ssh", {})) if grants is None else grants)
         with request_server(directory / "control.sock", dispatch):
             yield
     finally:
-        for handle in (relay, browser):
+        for handle in (relay, agent, *browsers.values()):
             if handle:
                 handle.close()
         (directory / "config/github-token").unlink(missing_ok=True)
@@ -1012,6 +1391,26 @@ def compose(*args, **kw):
     return command(*compose_args(*args), **kw)
 
 
+AGENT_CLIS = {"codex": "@openai/codex", "claude": "@anthropic-ai/claude-code"}
+
+
+def latest_cli_versions():
+    """Build arguments naming the newest published agent CLIs; Compose's pinned defaults cover any lookup that fails."""
+    env = {}
+    for tool, package in AGENT_CLIS.items():
+        try:
+            with urllib.request.urlopen(f"https://registry.npmjs.org/{package}/latest", timeout=15) as response:
+                version = json.load(response)["version"]
+            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*", version):
+                raise ValueError("unexpected version " + repr(version))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"Could not look up the latest {package}; building the pinned version ({error})", file=sys.stderr)
+            continue
+        print(f"Building {tool} with {package}@{version}", flush=True)
+        env[f"FEN_{tool.upper()}_VERSION"] = version
+    return env
+
+
 def runtime_env(record, workspace):
     # Avoid caller environment overriding Compose bindings.
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FEN_", "COMPOSE_", "DOCKER_"))}
@@ -1080,8 +1479,18 @@ def render_registry():
                 routes[name] = {'host': url.hostname, 'port': url.port or (443 if url.scheme == 'https' else 80),
                                 'scheme': url.scheme, 'path': (url.path or '/') + ('?' + url.query if url.query else ''),
                                 'headers': entry.get('headers', {})}
-        clients[record["agent_ip"]] = {**common, "role": "agent", "browser_ip": browser_ip(record),
-                                       "mcps": record["mcps"], "custom_mcps": routes}
+        extra = record.get("browsers", {})
+        clients[record["agent_ip"]] = {**common, "role": "agent",
+                                       "browsers": {"playwright": browser_ip(record),
+                                                    **{name: entry["ip"] for name, entry in extra.items()}},
+                                       "instances": {name: base for name in record["mcps"]
+                                                     if (base := mcp_base(name, MCP_NAMES)) != name},
+                                       "mcps": record["mcps"], "custom_mcps": routes,
+                                       "ssh": sorted({f"{grant['host']}:{grant['port']}"
+                                                      for grant in record.get("ssh", {}).values()}),
+                                       "ssh_any": "ssh" in capabilities(record)}
+        for entry in extra.values():
+            clients[entry["ip"]] = {**common, "role": "browser"}
         if record.get("shared_browser"):
             shared = True
         else:
@@ -1092,6 +1501,7 @@ def render_registry():
                                         "name": "shared-browser", "role": "browser"}
     atomic(STATE / "config/gateway.json", {
         "clients": clients, "blocked_networks": CFG["blocked_networks"],
+        "ssh_networks": [str(network) for network in ssh_networks()],
         "mcps": {
             # confirm_tools: the gateway asks the run's approver (Slack Allow/Deny) before forwarding.
             "gmail": {"host": prefix + ".3", "port": 8443, "scheme": "https", "path": "/mcp",
@@ -1115,28 +1525,39 @@ def firewall_text():
                "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16",
                "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"]
     blocked += CFG["blocked_networks"]
+    # SSH ports of current grants; open_ssh_ports adds new ones without a reload.
+    # The ssh capability (any host) opens every port; the gateway still checks each run.
+    records = load(STATE / "registry.json", {}).values()
+    ssh_ports = ["1-65535"] if any("ssh" in capabilities(record) for record in records) else sorted(
+        {22} | {grant["port"] for record in records for grant in record.get("ssh", {}).values()})
+    # Operator-chosen private ranges (such as a tailnet) that SSH alone may reach.
+    reachable = ", ".join(map(str, ssh_networks()))
+    ssh_private = (f'\n  iifname "br-fen-out" ip saddr {ext}.2 ip daddr {{ {reachable} }} tcp dport @ssh_ports accept'
+                   if reachable else "")
     if MACOS:
         # Docker Desktop's kernel has no bridge connection tracking. Admit
         # replies statelessly: agents and browsers lack NET_RAW and cannot
         # spoof the trusted gateway and service source addresses.
-        replies = f"""ip saddr {prefix}.2 tcp sport {{ 8080,8081 }} accept
+        replies = f"""ip saddr {prefix}.2 tcp sport {{ 8080,8081,8082 }} accept
   ip saddr {{ {prefix}.3,{prefix}.4,{prefix}.6 }} ip daddr {prefix}.2 tcp sport 8443 accept
-  ip saddr {{ {prefix}.5,{prefix}.128-{prefix}.191 }} ip daddr {prefix}.2 tcp sport 8931 accept"""
+  ip saddr {{ {prefix}.5,{prefix}.128-{prefix}.254 }} ip daddr {prefix}.2 tcp sport 8931 accept"""
     else:
         replies = "ct state established,related accept"
     return f"""add table inet fen
 delete table inet fen
 table inet fen {{
  set private4 {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {", ".join(blocked)} }} }}
+ set ssh_ports {{ type inet_service; flags interval; auto-merge; elements = {{ {", ".join(map(str, ssh_ports))} }} }}
  chain input {{ type filter hook input priority -20; policy accept;
   iifname {{ "br-fen", "br-fen-out" }} ct state established,related accept
   iifname {{ "br-fen", "br-fen-out" }} counter drop
  }}
  chain forward {{ type filter hook forward priority -20; policy accept;
   iifname {{ "br-fen", "br-fen-out" }} meta nfproto ipv6 counter drop
-  iifname "br-fen" oifname != "br-fen" counter drop
+  iifname "br-fen" oifname != "br-fen" counter drop{ssh_private}
   iifname "br-fen-out" ip saddr {ext}.2 ip daddr @private4 counter drop
   iifname "br-fen-out" ip saddr {ext}.2 tcp dport {{ 80,443 }} accept
+  iifname "br-fen-out" ip saddr {ext}.2 tcp dport @ssh_ports accept
   iifname "br-fen-out" ip saddr {ext}.2 ip daddr {{ 1.1.1.1,9.9.9.9 }} udp dport 53 accept
   iifname "br-fen-out" ip saddr {ext}.2 ip daddr {{ 1.1.1.1,9.9.9.9 }} tcp dport 53 accept
   iifname "br-fen-out" counter drop
@@ -1148,9 +1569,9 @@ table bridge fen {{
  chain isolated {{
   ether type arp accept
   {replies}
-  ip daddr {prefix}.2 tcp dport {{ 8080,8081 }} accept
+  ip daddr {prefix}.2 tcp dport {{ 8080,8081,8082 }} accept
   ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4,{prefix}.6 }} tcp dport 8443 accept
-  ip saddr {prefix}.2 ip daddr {{ {prefix}.5,{prefix}.128-{prefix}.191 }} tcp dport 8931 accept
+  ip saddr {prefix}.2 ip daddr {{ {prefix}.5,{prefix}.128-{prefix}.254 }} tcp dport 8931 accept
   counter drop
  }}
  chain forward {{ type filter hook forward priority -200; policy accept;
@@ -1347,7 +1768,8 @@ def validate_workspace(path, home, uid):
                  *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker", ".antigravity-docker",
                                     ".fen-accounts", ".fen-home"))]
     if path == home or home.is_relative_to(path):
-        raise ValueError("Run inside a project directory, not your home or one of its parents")
+        raise ValueError(f"Fen mounts the current directory into the agent, and {path} would expose your "
+                         "whole home directory. cd into a project first, e.g. cd ~/projects/my-app && fen run codex")
     if any(path.is_relative_to(p) or p.is_relative_to(path) for p in forbidden[2:]):
         raise ValueError("Do not mount host control files or login directories as a workspace")
     if not path.is_dir() or path.stat().st_uid != uid:
@@ -1660,14 +2082,15 @@ def set_run_phase(record, phase):
 def unregister(record):
     if record.get("shared_browser"):
         release_shared_browser(record["run_id"])
-    # Stop both network identities before their addresses can be reused.
-    for key in ("agent_container", "browser_container"):
-        subprocess.run(["docker", "rm", "-f", record[key]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if inspect(record[key]) is not None:
+    # Stop every network identity before its address can be reused.
+    for container in (record["agent_container"], record["browser_container"],
+                      *(entry["container"] for entry in record.get("browsers", {}).values())):
+        subprocess.run(["docker", "rm", "-f", container], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if inspect(container) is not None:
             raise RuntimeError("Container could not be removed; keeping its run registration")
     if MACOS:
         # Relays of a crashed launcher, then the volume holding their sockets.
-        subprocess.run(["docker", "rm", "-f", *("fen-" + kind + "-" + record["run_id"] for kind in ("docker", "manage"))],
+        subprocess.run(["docker", "rm", "-f", *("fen-" + kind + "-" + record["run_id"] for kind in ("docker", "manage", "ssh"))],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["docker", "volume", "rm", "-f", socket_volume(record["run_id"])],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1721,6 +2144,7 @@ def run_agent(args):
             raise ValueError("--approver must be a Unix socket owned by " + CFG["user"])
     selected = select_capabilities(getattr(args, "changes", None) or [])
     credential = prepare_capabilities(selected)
+    grants = ssh_grants(selected, {})
     if args.tool == "codex" and os.geteuid() != 0:
         check_codex_config(CFG.get("home", Path.home()))
     run_id = args.run_id or new_run_id()
@@ -1759,7 +2183,7 @@ def run_agent(args):
         if invocation and invocation[0] == "--":
             invocation = invocation[1:]
         tty = [] if sys.stdin.isatty() and sys.stdout.isatty() else ["-T"]
-        with capability_server(record, credential), management_server(record), approval_server(record):
+        with capability_server(record, credential, grants), management_server(record), approval_server(record):
             if MACOS:
                 workspace_source(run_id)  # Narrow the path recheck window before Docker mounts it.
             set_run_phase(record, "launching")
@@ -1782,6 +2206,8 @@ def configure(name=None, value=None):
         if name == "slack_mcp_source":
             if value and not (Path(value).is_absolute() and (Path(value) / "package.json").is_file()):
                 raise ValueError("slack_mcp_source must be an absolute path to a slack-mcp checkout")
+        elif name == "ssh_networks":
+            value = check_ssh_networks(value)
         elif value not in ("true", "false"):
             raise ValueError(f"{name} takes true or false")
         with locked():
@@ -1791,7 +2217,12 @@ def configure(name=None, value=None):
             CFG.update(settings)
             if name == "slack_mcp_source":
                 write_env()
-        if name in TEXT_OPTIONS:
+            if name == "ssh_networks":
+                render_registry()
+        if name == "ssh_networks":
+            install_firewall()
+            print(f"ssh_networks = {value or '(none)'}. Applied to the gateway and firewall now.")
+        elif name in TEXT_OPTIONS:
             print(f"{name} = {value}. Run {ADMIN}fen up to apply it.")
         else:
             print(f"{name} = {value}. New runs use it; running ones keep their setting.")
@@ -1839,7 +2270,7 @@ def main(argv=None):
     p.add_argument("--blocked-network", action="append", default=[])
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
-    sub.add_parser("update", help="Reinstall and rebuild from the original install source")
+    sub.add_parser("update", help="Reinstall from the original install source and rebuild with the latest Claude Code and Codex")
     p = sub.add_parser("config", help="Show or change host settings: " + ", ".join([*OPTIONS, *TEXT_OPTIONS]))
     p.add_argument("name", nargs="?", choices=sorted([*OPTIONS, *TEXT_OPTIONS]))
     p.add_argument("value", nargs="?")
@@ -1875,7 +2306,12 @@ def main(argv=None):
     p.add_argument("text", nargs="?", help="Literal text; omit to read stdin")
     p = sub.add_parser("vnc", help="View and control an agent's browser through noVNC")
     p.add_argument("session", help="Session number from fen resume, or a run ID")
+    p.add_argument("mcp", nargs="?", default="playwright", help="Browser to view, such as playwright_2 (default: playwright)")
     p.add_argument("--port", type=int, default=0, help="Loopback port to serve on (default: any free port)")
+    p = sub.add_parser("forward", help="Forward a loopback port to a port inside an agent's container")
+    p.add_argument("session", help="Session number from fen resume, or a run ID")
+    p.add_argument("port", type=int, help="Port inside the agent container")
+    p.add_argument("--local-port", type=int, help="Loopback port to listen on (default: the same port; 0 for any free port)")
     p = sub.add_parser("resume", help="List sessions or reattach to one")
     p.add_argument("session", nargs="?", help="Session number or run ID; omit to list sessions")
     for name in ("block", "unblock", "stop", "kill"):
@@ -1884,6 +2320,7 @@ def main(argv=None):
     for name in ("events", "urls"):
         p = sub.add_parser(name)
         p.add_argument("--run")
+    sub.add_parser("ssh-key", help="Print Fen's SSH public key (created on first use) for hosts granted with -a ssh:NAME")
     p = sub.add_parser("secret")
     p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token"])
     p = sub.add_parser("import-google")
@@ -1933,7 +2370,8 @@ def main(argv=None):
         configure(args.name, args.value)
     elif args.action == "build":
         profiles = ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "runs", "tools"]
-        compose(*(arg for profile in profiles for arg in ("--profile", profile)), "build")
+        compose(*(arg for profile in profiles for arg in ("--profile", profile)), "build",
+                env=os.environ | latest_cli_versions())
     elif args.action == "up":
         up()
     elif args.action in ("run", "manage"):
@@ -1957,7 +2395,9 @@ def main(argv=None):
             text = sys.stdin.read(MAX_INPUT + 1)
         write_agent(args.run_id, text)
     elif args.action == "vnc":
-        view_browser(args.session, args.port)
+        view_browser(args.session, args.port, args.mcp)
+    elif args.action == "forward":
+        forward_port(args.session, args.port, args.local_port)
     elif args.action in ("kill", "stop"):
         kill_agent(args.run_id)
     elif args.action == "status":
@@ -1991,6 +2431,8 @@ def main(argv=None):
                         print(line, end="")
                     elif event.get("event") == "request":
                         print(json.dumps({k: event.get(k) for k in ("time", "run_id", "role", "method", "url")}))
+    elif args.action == "ssh-key":
+        print(ssh_key().with_suffix(".pub").read_text(), end="")
     elif args.action == "secret":
         if sys.stdin.isatty():
             raise ValueError("Pipe one token over stdin; do not put credentials on the command line")

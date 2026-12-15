@@ -2,10 +2,11 @@
 #
 # Host Unix sockets cannot cross Docker Desktop's file sharing. Each run gets a
 # VM-local volume instead; helper containers serve the management socket (for
-# managers) and the revocable Docker relay (when granted) inside it.
+# managers), the revocable Docker relay and the SSH agent (when granted) inside it.
 x-sockets: &sockets
   environment:
     DOCKER_HOST: unix:///run/fen-management/docker.sock
+    SSH_AUTH_SOCK: /run/fen-management/ssh-agent.sock
   volumes:
     - type: volume
       source: sockets

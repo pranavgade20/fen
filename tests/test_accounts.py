@@ -92,7 +92,7 @@ class AccountTests(unittest.TestCase):
 
     def test_detached_sessions_keep_the_account(self):
         args = argparse.Namespace(action="run", tool="claude", workspace=Path("/tmp/a project"), command=[], detach=True, account="U123")
-        with patch.object(fen.shutil, "which", return_value="/bin/tool"), \
+        with patch.object(fen.shutil, "which", return_value="/bin/tool"), patch.object(fen, "validate_workspace"), \
                 patch.object(fen.subprocess, "run") as run, patch.object(fen, "new_run_id", return_value=RUN):
             fen.start_session(args)
         child = shlex.split(run.call_args.args[0][-1])

@@ -180,13 +180,16 @@ services:
     build:
       context: ./images
       dockerfile: agent.Dockerfile
-      args: {AGENT: codex, CLI_VERSION: "0.169.0"}
+      # fen build sets FEN_CODEX_VERSION to the latest release; the default applies when npm is unreachable.
+      args: {AGENT: codex, CLI_VERSION: "${FEN_CODEX_VERSION:-0.177.3}"}
     networks:
       mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
     environment:
       <<: [*proxy, *terminal]
       HOME: /home/codex
       FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+      # Present while an ssh:NAME capability is granted.
+      SSH_AUTH_SOCK: /run/fen/ssh-agent.sock
     volumes:
       # Persistent home shared by every run (gh, git and tool config); the mounts below sit inside it.
       - type: bind
@@ -219,13 +222,15 @@ services:
     build:
       context: ./images
       dockerfile: agent.Dockerfile
-      args: {AGENT: claude, CLI_VERSION: "2.1.325"}
+      args: {AGENT: claude, CLI_VERSION: "${FEN_CLAUDE_VERSION:-2.1.346}"}
     networks:
       mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
     environment:
       <<: [*proxy, *terminal]
       HOME: /home/claude
       FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+      # Present while an ssh:NAME capability is granted.
+      SSH_AUTH_SOCK: /run/fen/ssh-agent.sock
     volumes:
       # Persistent home shared by every run; see the codex service.
       - type: bind
@@ -276,6 +281,8 @@ services:
       <<: [*proxy, *terminal]
       HOME: /home/antigravity
       FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+      # Present while an ssh:NAME capability is granted.
+      SSH_AUTH_SOCK: /run/fen/ssh-agent.sock
     volumes:
       # Persistent home shared by every run; see the codex service.
       - type: bind

@@ -17,7 +17,8 @@ LIMIT = 1024 * 1024
 
 
 def validate(name, entry):
-    if not isinstance(name, str) or not NAME.fullmatch(name) or name in RESERVED:
+    if (not isinstance(name, str) or not NAME.fullmatch(name) or name in RESERVED
+            or re.fullmatch(r'(.+)_[1-9]', name) and name.rsplit('_', 1)[0] in RESERVED):
         raise ValueError('Use a unique MCP name (letters, digits, underscores or hyphens; start with a letter)')
     if not isinstance(entry, dict):
         raise ValueError(f'{name}: expected an MCP configuration object')
