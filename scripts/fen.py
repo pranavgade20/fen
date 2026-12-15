@@ -1098,8 +1098,11 @@ def render_registry():
                       "internal": True, "secret": "gmail-mcp-key", "confirm_tools": ["drive_trash_file", "drive_trash_files"]},
             "missive": {"host": prefix + ".4", "port": 8443, "scheme": "https", "path": "/mcp",
                         "internal": True, "secret": "missive-mcp-key"},
+            # Every slack-mcp write tool, enabled or not, so turning a flag on in compose.yaml can't skip approval.
             "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
-                      "internal": True, "secret": "slack-mcp-key"},
+                      "internal": True, "secret": "slack-mcp-key",
+                      "confirm_tools": ["post_message", "add_reaction", "add_reactions", "upload_file",
+                                        "create_channel", "set_channel_details", "invite_to_channel"]},
             "airtable": {"host": "mcp.airtable.com", "port": 443, "scheme": "https",
                          "path": "/mcp", "secret": "airtable-token"},
             "fireflies": {"host": "api.fireflies.ai", "port": 443, "scheme": "https",
