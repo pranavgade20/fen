@@ -157,7 +157,8 @@ services:
       SLACK_READ_CHANNELS: "*"
       SLACK_ENABLE_POST: "true"    # messages and thread replies, each approved in Slack
       SLACK_ENABLE_REACT: "false"
-      SLACK_ENABLE_UPLOAD: "true"  # files up to 2 MB (e.g. charts), each approved in Slack
+      SLACK_ENABLE_UPLOAD: "true"
+      SLACK_ENABLE_CHANNELS: "true"  # create channels, set purpose/topic, add existing members
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_STATE:-/var/lib/fen}/services/slack/tls:/tls:ro
