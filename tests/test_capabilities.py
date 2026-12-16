@@ -305,6 +305,8 @@ module['main']()
             self.assertEqual(gateway['clients']['172.30.90.6'], {'name': 'slack', 'role': 'service', 'domains': ['slack.com']})
             self.assertEqual(gateway['mcps']['slack']['host'], '172.30.90.6')
             self.assertEqual(gateway['mcps']['slack']['secret'], 'slack-mcp-key')
+            # Every Slack write waits for the thread owner's Allow/Deny.
+            self.assertTrue({'post_message', 'upload_file', 'add_reaction', 'add_reactions'} <= set(gateway['mcps']['slack']['confirm_tools']))
             with patch.dict(fen.CFG, egress_prefix='172.30.91'):
                 self.assertIn('172.30.90.6', fen.firewall_text())
 
