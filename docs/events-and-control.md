@@ -17,7 +17,7 @@ Common fields:
 
 Event types:
 
-* `connect`: TLS CONNECT hostname and port. Inner HTTP requests have separate flow IDs.
+* `connect`: TLS CONNECT hostname and port. Inner HTTP requests have separate flow IDs. SSH relay connections carry `lane: ssh`, and their `flow_id` is the tunnel's own.
 * `request`: `lane` (`network`, `inference`, `mcp`), `method`, redacted `url`, redacted `headers`, and `llm` (`responses`, `chat`, `messages`, or null).
 * `response_headers`: `status`, original redacted `url`, upstream `route` and redacted `headers`.
 * `complete`: status after a completed HTTP response.
@@ -25,6 +25,7 @@ Event types:
 * `terminated`: an active flow killed by the asynchronous policy watcher.
 * `error`: upstream transport failure; deliberately omits exception text that might contain secrets.
 * `websocket_end`: end of an upgraded connection.
+* `tunnel_end`: end of an SSH tunnel, with bytes `sent` and `received` and its `duration` in seconds. A tunnel cut by a dropped grant or policy ends with `terminated` instead.
 * `llm_start`: a model call on a Responses WebSocket, with a distinct `call_id`, method `WS`, and `transport: websocket`. Handshakes and `generate: false` warmups do not create calls.
 * `llm_update`: model, cumulative server `usage`, and completion/error `result` when available. HTTP `call_id` equals `flow_id`; WebSocket turns append a sequence number. Events retain the underlying network `flow_id` for correlation.
 
@@ -44,7 +45,7 @@ MCP routing rewrites a request's destination after its incoming audit event. `re
 }
 ```
 
-Blocked hosts match the exact lowercase hostname and subdomains. A blocked run includes its agent and browser. The gateway checks each request synchronously and checks active HTTP/WebSocket flows approximately every 250 ms. Missing/malformed policy or an audit failure terminates the gateway; Docker restarts it, and no alternate network route opens.
+Blocked hosts match the exact lowercase hostname and subdomains. A blocked run includes its agent and browser. The gateway checks each request synchronously and checks active HTTP/WebSocket flows and SSH tunnels approximately every 250 ms. Missing/malformed policy or an audit failure terminates the gateway; Docker restarts it, and no alternate network route opens.
 
 Trusted writers must take an exclusive `flock` on `control/.policy.lock`, preserve fields they do not manage, write valid JSON to a new file in that directory, and atomically rename it onto `policy.json`. Make the resulting file readable by gateway UID 1000. The host commands and example monitor follow this convention. Do not truncate the live policy file in place.
 
@@ -117,6 +118,23 @@ file, never part of registry records, Docker environment variables, or command
 arguments. The `gh` wrapper reads it for each invocation; the Git credential
 helper uses the same wrapper. Dropping a grant cannot revoke copied credentials
 or undo host actions already performed through Docker.
+
+An `ssh:NAME` grant is resolved once with the operator's `ssh -G NAME` and
+stored in the run record as host, port, user and key paths; the gateway grant
+list names each `HOST:PORT`. Its port joins the firewall's `ssh_ports` set,
+which keeps ports added while Fen is running until the next firewall reload.
+The run's own `ssh-agent` runs on the host (in a helper container inside
+Docker Desktop's VM on macOS), holding Fen's key and the private keys the
+grants' configuration names. Keys are read on the host and loaded over stdin;
+the agent is served through a relay at `ssh-agent.sock`, owned by UID 1000 with
+mode 0600. The run's config mount holds only public keys, a generated
+`ssh_config` with each grant's `Host` block, and a `known_hosts` with granted
+hosts' pinned keys. Dropping the last `ssh:` grant stops the agent and relay;
+dropping any one unloads its keys and closes its tunnels on the next policy check.
+The `ssh` capability sets `ssh_any` on the run's gateway entry, so the relay
+admits any public `HOST:PORT`, and adds the range 1-65535 to `ssh_ports`. Its
+generated `ssh_config` ends with a `Host *` block using `accept-new` and the
+shared home's `~/.ssh/known_hosts`.
 
 Terminal operations run as the operator through tmux or screen, with bounded
 text input and serialized operations per run. Reading returns a snapshot of

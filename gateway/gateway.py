@@ -1,4 +1,4 @@
-"""Single audited exit for sandbox HTTP(S), inference, and MCP traffic.
+"""Single audited exit for sandbox HTTP(S), inference, MCP, and granted SSH traffic.
 
 The kernel firewall is the enforcement boundary. This addon adds identity,
 credential injection, destination checks, and request/model-call audit logs.
@@ -17,6 +17,7 @@ import re
 import runpy
 import socket
 import time
+import uuid
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from mitmproxy import http
@@ -24,6 +25,8 @@ from mitmproxy import http
 SENSITIVE = re.compile(r"authorization|cookie|token|secret|password|key|credential|signature", re.I)
 PROVIDERS = {"api.openai.com", "api.anthropic.com"}
 LLM = runpy.run_path(str(Path(__file__).with_name('llm.py')))
+SSH_PORT = 8082
+SSH_CONNECT = re.compile(rb"CONNECT ([A-Za-z0-9.-]{1,253}):(\d{1,5}) HTTP/1\.[01]")
 
 
 def fail_closed(method):
@@ -90,6 +93,8 @@ class Gateway:
         self.policy_mtime = None
         self.policy = {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}
         self.active = {}
+        self.tunnels = {}
+        self.ssh_server = None
         self.llm_calls = {}
         self.llm_directory = Path(os.environ.get('FEN_LLM_LOGS', '/logs/llm'))
         self.watcher = None
@@ -137,20 +142,39 @@ class Gateway:
                     self.finish_llm(flow, 'terminated')
                     flow.kill()
                     self.active.pop(flow.id, None)
+            self.revoke_tunnels()
             await asyncio.sleep(0.25)
 
-    def running(self):
+    def revoke_tunnels(self):
+        # mitmproxy cannot kill raw streams in transit, so SSH has its own relay.
+        for tunnel in list(self.tunnels.values()):
+            current = self.client_for(tunnel["source"]) or {}
+            if (current.get("run_id") != tunnel["client"].get("run_id") or
+                    not self.ssh_allowed(current, tunnel["host"], tunnel["port"])):
+                self.tunnel_log(tunnel, "terminated", reason="SSH grant dropped or monitor policy")
+                self.tunnels.pop(tunnel["id"], None)
+                for writer in tunnel["writers"]:
+                    writer.close()
+
+    @fail_closed
+    async def running(self):
         self.watcher = asyncio.create_task(self.watch_policy())
+        self.ssh_server = await asyncio.start_server(self.ssh_tunnel, "0.0.0.0", SSH_PORT)
 
     def done(self):
         if self.watcher:
             self.watcher.cancel()
+        if self.ssh_server:
+            self.ssh_server.close()
 
     def secret(self, name):
         path = self.secrets / name
         return path.read_text().strip() if path.is_file() else ""
 
     def client(self, flow):
+        return self.client_for(flow.client_conn.peername[0])
+
+    def client_for(self, address):
         # Adding a sandbox updates this root-owned config atomically. Existing
         # HTTP/SSE sessions stay connected; no gateway restart is required.
         if self.config_file:
@@ -159,14 +183,17 @@ class Gateway:
                 self.config = json.loads(self.config_file.read_text())
                 self.clients = self.config['clients']
                 self.config_mtime = mtime
-        return self.clients.get(flow.client_conn.peername[0])
+        return self.clients.get(address)
 
     def log(self, flow, event, **extra):
         client = flow.metadata.get("fen_client") or self.client(flow) or {}
-        record = dict(schema_version=1, time=time.time(), event=event, flow_id=flow.id,
+        self.record(client, flow.id, flow.client_conn.peername[0], event, **extra)
+
+    def record(self, client, flow_id, source, event, **extra):
+        record = dict(schema_version=1, time=time.time(), event=event, flow_id=flow_id,
                       run_id=client.get("run_id"), tool=client.get("tool"),
                       agent=client.get("name", "unknown"), role=client.get("role"),
-                      source=flow.client_conn.peername[0], **extra)
+                      source=source, **extra)
         self.audit.info(json.dumps(record, ensure_ascii=True))
 
     def deny(self, flow, message, status=403):
@@ -197,10 +224,12 @@ class Gateway:
         # retain the same fail-closed behavior as the rest of the gateway.
         return fail_closed(tap)
 
-    async def public_address(self, host, port):
+    async def public_address(self, host, port, private=()):
+        """Resolve to one checked address. SSH may also reach the operator's ssh_networks (private)."""
         answers = await asyncio.get_running_loop().getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
         addresses = {item[4][0] for item in answers}
-        if not addresses or any(not ipaddress.ip_address(a).is_global or
+        if not addresses or any(not (ipaddress.ip_address(a).is_global or
+                                     any(ipaddress.ip_address(a) in ipaddress.ip_network(n) for n in private)) or
             any(ipaddress.ip_address(a) in ipaddress.ip_network(n) for n in self.config.get("blocked_networks", []))
             for a in addresses):
             raise ValueError("Non-public destination")
@@ -219,6 +248,98 @@ class Gateway:
             await self.public_address(flow.request.host, flow.request.port)
         except (ValueError, OSError):
             self.deny(flow, "CONNECT destination denied")
+
+    def ssh_allowed(self, client, host, port):
+        """Agents reach the HOST:PORT their ssh:NAME grants resolved to, or any public host with
+        the ssh capability, unless policy blocks the run or host."""
+        self.refresh_policy()
+        return (client.get("role") == "agent" and
+                (client.get("ssh_any") or f"{host}:{port}" in client.get("ssh", [])) and
+                client.get("run_id") not in self.policy["blocked_runs"] and
+                not any(host == d or host.endswith("." + d) for d in self.policy["blocked_hosts"]))
+
+    def tunnel_log(self, tunnel, event, **extra):
+        self.record(tunnel["client"], tunnel["id"], tunnel["source"], event, **extra)
+
+    @fail_closed
+    async def ssh_tunnel(self, reader, writer):
+        source = (writer.get_extra_info("peername") or ("unknown",))[0]
+        tunnel = {"id": str(uuid.uuid4()), "source": source, "client": self.client_for(source) or {},
+                  "writers": [writer], "sent": 0, "received": 0}
+        try:
+            await self.ssh_session(tunnel, reader, writer)
+        finally:
+            self.tunnels.pop(tunnel["id"], None)
+            for stream in tunnel["writers"]:
+                stream.close()
+
+    async def ssh_session(self, tunnel, reader, writer):
+        """Serve one HTTP-style CONNECT for SSH, then relay bytes without inspecting them."""
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            return
+        match = SSH_CONNECT.fullmatch(head.split(b"\r\n", 1)[0])
+        if not match:
+            return await self.ssh_refuse(tunnel, writer, 400, "Expected CONNECT HOST:PORT HTTP/1.1")
+        tunnel.update(host=match[1].decode().lower().rstrip("."), port=int(match[2]), started=time.time())
+        client, host, port = tunnel["client"], tunnel["host"], tunnel["port"]
+        self.tunnel_log(tunnel, "connect", lane="ssh", host=host, port=port)
+        if not client:
+            return await self.ssh_refuse(tunnel, writer, 403, "Unknown client")
+        self.refresh_policy()
+        if client.get("run_id") in self.policy["blocked_runs"]:
+            return await self.ssh_refuse(tunnel, writer, 403, "Blocked by monitor policy")
+        if not self.ssh_allowed(client, host, port):
+            return await self.ssh_refuse(tunnel, writer, 403, "SSH to this host and port is not granted to this agent")
+        try:
+            # Connect to the address that was checked, so DNS cannot rebind in between.
+            address = await self.public_address(host, port, self.config.get("ssh_networks", []))
+        except (OSError, ValueError):
+            return await self.ssh_refuse(tunnel, writer, 403, "SSH destination is private; the operator can allow "
+                                                              "its range with fen config ssh_networks")
+        try:
+            upstream_reader, upstream = await asyncio.wait_for(asyncio.open_connection(address, port), 15)
+        except (OSError, asyncio.TimeoutError):
+            self.tunnel_log(tunnel, "error", reason="upstream transport failure")
+            return await self.ssh_respond(writer, 502, "SSH host unreachable")
+        tunnel["writers"].append(upstream)
+        self.tunnels[tunnel["id"]] = tunnel
+        try:
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await writer.drain()
+        except OSError:
+            pass
+        await asyncio.gather(self.ssh_pump(tunnel, reader, upstream, "sent"),
+                             self.ssh_pump(tunnel, upstream_reader, writer, "received"))
+        if self.tunnels.pop(tunnel["id"], None):
+            self.tunnel_log(tunnel, "tunnel_end", sent=tunnel["sent"], received=tunnel["received"],
+                            duration=round(time.time() - tunnel["started"], 3))
+
+    async def ssh_pump(self, tunnel, source, target, counter):
+        try:
+            while data := await source.read(65536):
+                tunnel[counter] += len(data)
+                target.write(data)
+                await target.drain()
+            if target.can_write_eof():
+                target.write_eof()
+        except OSError:
+            for stream in tunnel["writers"]:
+                stream.close()
+
+    async def ssh_refuse(self, tunnel, writer, status, message):
+        self.tunnel_log(tunnel, "denied", reason=message)
+        await self.ssh_respond(writer, status, message)
+
+    async def ssh_respond(self, writer, status, message):
+        body = json.dumps({"error": message}).encode()
+        try:
+            writer.write(b"HTTP/1.1 %d %s\r\ncontent-type: application/json\r\ncontent-length: %d\r\n\r\n%s" % (
+                status, {400: b"Bad Request", 403: b"Forbidden", 502: b"Bad Gateway"}[status], len(body), body))
+            await writer.drain()
+        except OSError:
+            pass
 
     @fail_closed
     def tcp_start(self, flow):
@@ -285,9 +406,12 @@ class Gateway:
                 if name not in client.get("mcps", []):
                     self.deny(flow, "MCP is not granted to this agent")
                     return
-                route = client.get("custom_mcps", {}).get(name) or self.config["mcps"].get(name)
-                if name == "playwright":
-                    route = {"host": client["browser_ip"], "port": 8931, "scheme": "http", "path": "/mcp", "internal": True}
+                # Instances such as gmail_2 reuse their base route; each playwright_N has its own browser.
+                base = client.get("instances", {}).get(name, name)
+                route = client.get("custom_mcps", {}).get(name) or self.config["mcps"].get(base)
+                if base == "playwright":
+                    host = client.get("browsers", {}).get(name)
+                    route = host and {"host": host, "port": 8931, "scheme": "http", "path": "/mcp", "internal": True}
                 if not route:
                     self.deny(flow, "Unknown MCP", 404)
                     return

@@ -37,9 +37,18 @@ RUN = "20261020-120000-01234567"
 class SessionTests(unittest.TestCase):
     def setUp(self):
         # Keep the operator's real Codex login config out of these tests.
-        patcher = patch.object(fen, "check_codex_config")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name in ("check_codex_config", "validate_workspace"):
+            patcher = patch.object(fen, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_home_is_refused_before_a_session_starts(self):
+        # Inside tmux the error would vanish with the session, leaving only [exited].
+        with patch.object(fen, "validate_workspace", side_effect=ValueError("cd into a project")), \
+                patch.object(fen.shutil, "which", return_value="/bin/tool"), patch.object(fen.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "cd into a project"):
+                fen.start_session(self.args(workspace=Path.home()))
+        run.assert_not_called()
 
     def args(self, **changes):
         values = dict(action="run", tool="codex", workspace=Path("/tmp/a project"), command=[], detach=False)

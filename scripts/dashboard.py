@@ -16,7 +16,7 @@ import textwrap
 MAX_FLOWS = 1000
 READ_BYTES = 4 * 1024 * 1024
 MAX_LINE = 256 * 1024
-FINAL = {"complete", "denied", "terminated", "error", "websocket_end"}
+FINAL = {"complete", "denied", "terminated", "error", "websocket_end", "tunnel_end"}
 LLM = runpy.run_path(str(Path(__file__).parents[1] / 'gateway/llm.py'))
 DETAIL_LIMIT = 32 * 1024 * 1024
 
@@ -121,6 +121,8 @@ class Flows:
                        lane=event.get("lane") if event.get("lane") in ("network", "inference", "mcp") else "network")
         elif kind == "connect":
             row.update(method="CONNECT", url=clean(event.get("host")) + ":" + clean(event.get("port")))
+            if event.get("lane") == "ssh":
+                row.update(time=timestamp, lane="ssh")
         if type(event.get("status")) is int:
             row["status"] = event["status"]
         if kind in ("request", "response_headers"):
@@ -143,9 +145,10 @@ class Flows:
 
     def snapshot(self):
         # Successful TLS setup is not a second HTTP request. Show rejected
-        # CONNECTs, which otherwise have no inner HTTP request to display.
+        # CONNECTs, which otherwise have no inner HTTP request to display,
+        # and SSH tunnels, whose bytes are never inspected.
         return [row.copy() for row in reversed(self.rows.values())
-                if row["method"] != "CONNECT" or row["state"] in ("denied", "terminated", "error")]
+                if row["method"] != "CONNECT" or row["lane"] == "ssh" or row["state"] in ("denied", "terminated", "error")]
 
 
 def load_detail(state, call_id):

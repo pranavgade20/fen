@@ -149,7 +149,7 @@ class FlagTests(unittest.TestCase):
     def test_detached_sessions_keep_auto_and_approver(self):
         args = argparse.Namespace(action="run", tool="claude", workspace=Path("/tmp/p"), command=[], detach=True,
                                   account=None, auto=True, approver=Path("/run/bot/approve.sock"))
-        with patch.object(fen.shutil, "which", return_value="/bin/tool"), \
+        with patch.object(fen.shutil, "which", return_value="/bin/tool"), patch.object(fen, "validate_workspace"), \
                 patch.object(fen.subprocess, "run") as run, patch.object(fen, "new_run_id", return_value=RUN), \
                 patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", io.StringIO()):
             fen.start_session(args)

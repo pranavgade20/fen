@@ -82,7 +82,7 @@ class CapabilityTests(unittest.TestCase):
         for backend in ('tmux', 'screen'):
             with patch.object(fen.shutil, 'which', side_effect=lambda name: name if name == backend else None), \
                     patch.object(fen.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run, \
-                    redirect_stdout(io.StringIO()):
+                    patch.object(fen, 'validate_workspace'), redirect_stdout(io.StringIO()):
                 fen.start_session(args)
             invocation = run.call_args.args[0]
             invocation = shlex.split(invocation[-1]) if backend == 'tmux' else invocation
@@ -162,7 +162,9 @@ module['main']()
                 patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': []}), \
                 patch.object(os, 'chown'), patch.object(fen, 'enabled_mcps', return_value=['playwright', 'gmail']), \
                 patch.object(fen, 'github_token', return_value='test-github-token'), \
-                patch.object(fen, 'Browser'):
+                patch.object(fen, 'resolve_ssh', return_value={'host': 'box.example.com', 'port': 2222, 'user': 'root',
+                                                               'keys': [], 'public_keys': []}) as resolve, \
+                patch.object(fen, 'open_ssh_ports') as ports, patch.object(fen, 'Browser'):
             base = Path(tmp)
             record = fen.register('codex', '/project', RUN)
             config = base / 'runs' / RUN / 'config'
@@ -171,7 +173,17 @@ module['main']()
                 with fen.capability_server(record):
                     self.assertFalse((config / 'docker.sock').exists())
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                        result = fen.patch_agent('fen-' + RUN, [('add', 'docker'), ('add', 'github'), ('drop', 'mcp:gmail')])
+                        result = fen.patch_agent('fen-' + RUN, [('add', 'docker'), ('add', 'github'), ('drop', 'mcp:gmail'),
+                                                                ('add', 'ssh:Box')])
+                        resolve.assert_called_once_with('box')
+                        ports.assert_called_with({2222})
+                        self.assertIn('HostName box.example.com', (config / 'ssh_config').read_text())
+                        self.assertTrue((config / 'ssh-agent.sock').is_socket())
+                        keys = subprocess.run(['ssh-add', '-L'], env={**os.environ, 'SSH_AUTH_SOCK': str(config / 'ssh-agent.sock')},
+                                              capture_output=True, text=True)
+                        self.assertIn('ssh-ed25519', keys.stdout)
+                        self.assertEqual(json.loads((base / 'config/gateway.json').read_text())['clients'][record['agent_ip']]['ssh'],
+                                         ['box.example.com:2222'])
                         connection.settimeout(2)
                         connection.connect(str(config / 'docker.sock'))
                         payload = b'HTTP/1.1 101 UPGRADED\r\n\r\n\x00\xffbinary exec data'
@@ -189,8 +201,11 @@ module['main']()
                         self.assertIn('fen', codex)
                         routed = json.loads((base / 'config/gateway.json').read_text())['clients'][record['agent_ip']]['mcps']
                         self.assertNotIn('gmail', routed)
-                        result = fen.patch_agent(RUN, [('drop', 'docker'), ('drop', 'github'), ('add', 'mcp:gmail')])
+                        result = fen.patch_agent(RUN, [('drop', 'docker'), ('drop', 'github'), ('add', 'mcp:gmail'),
+                                                       ('drop', 'ssh:box')])
                         self.assertEqual(connection.recv(1), b'')  # existing Docker streams are revoked too
+                        self.assertFalse((config / 'ssh-agent.sock').exists())
+                        self.assertFalse((base / 'runs' / RUN / 'ssh-agent.sock').exists())
                         self.assertFalse((config / 'docker.sock').exists())
                         self.assertFalse((config / 'github-token').exists())
                         self.assertIn('mcp:gmail', result['capabilities'])
@@ -241,6 +256,53 @@ module['main']()
                 self.assertEqual(browser.call_count, 2)
             self.assertEqual(browser.return_value.close.call_count, 2)  # the run's exit removes it too
 
+    def test_numbered_instances_need_their_base_mcp(self):
+        with patch.object(fen, 'enabled_mcps', return_value=['playwright']), \
+                patch.object(fen, 'custom_mcps', return_value={}):
+            self.assertEqual(fen.select_capabilities([('add', 'mcp:playwright_2'), ('add', 'mcp:playwright_1')]),
+                             ['mcp:playwright', 'mcp:playwright_1', 'mcp:playwright_2'])
+            for name in ('mcp:playwright_0', 'mcp:playwright_10', 'mcp:bogus_2'):
+                with self.assertRaisesRegex(ValueError, 'Unknown capability'):
+                    fen.select_capabilities([('add', name)])
+            with self.assertRaisesRegex(ValueError, 'not configured'):
+                fen.select_capabilities([('add', 'mcp:gmail_2')])
+            with self.assertRaisesRegex(ValueError, 'Manager has not been granted mcp:playwright'):
+                fen.select_capabilities([('add', 'mcp:playwright_2')], [], ['mcp:gmail'])
+            self.assertEqual(fen.select_capabilities([('add', 'mcp:playwright_2')], [], ['mcp:playwright']),
+                             ['mcp:playwright_2'])
+
+    def test_each_playwright_instance_gets_its_own_browser_and_address(self):
+        temp_root = '/tmp' if sys.platform == 'darwin' else None
+        other = '20261022-120000-89abcdef'
+        with tempfile.TemporaryDirectory(dir=temp_root) as tmp, patch.object(fen, 'STATE', Path(tmp)), \
+                patch.object(fen, 'CFG', {'prefix': '172.30.90', 'blocked_networks': []}), \
+                patch.object(os, 'chown'), patch.object(fen, 'enabled_mcps', return_value=['playwright']), \
+                patch.object(fen, 'Browser') as browser:
+            record = fen.register('codex', '/project', RUN, selected=['mcp:playwright'])
+            neighbour = fen.register('claude', '/project', other, selected=[])
+            config = Path(tmp) / 'runs' / RUN / 'config'
+            with fen.capability_server(record):
+                fen.patch_agent(RUN, [('add', 'mcp:playwright_2'), ('add', 'mcp:playwright_3')])
+                self.assertEqual(sorted(call.args[1:] for call in browser.call_args_list[1:]), [
+                    ('fen-browser-' + RUN + '-playwright_2', '172.30.90.192'),
+                    ('fen-browser-' + RUN + '-playwright_3', '172.30.90.193')])
+                clients = json.loads((Path(tmp) / 'config/gateway.json').read_text())['clients']
+                self.assertEqual(clients[record['agent_ip']]['browsers'], {
+                    'playwright': record['browser_ip'], 'playwright_2': '172.30.90.192',
+                    'playwright_3': '172.30.90.193'})
+                self.assertEqual(clients[record['agent_ip']]['instances'],
+                                 {'playwright_2': 'playwright', 'playwright_3': 'playwright'})
+                self.assertEqual(clients['172.30.90.193']['role'], 'browser')
+                servers = json.loads((config / 'mcp.json').read_text())['mcpServers']
+                self.assertEqual(servers['playwright_2']['args'][-1], 'playwright_2')
+                fen.patch_agent(RUN, [('drop', 'mcp:playwright_2')])
+                self.assertEqual(browser.return_value.close.call_count, 1)
+                self.assertNotIn('172.30.90.192', json.loads((Path(tmp) / 'config/gateway.json').read_text())['clients'])
+                # A freed address goes to the next browser that needs one, from any run.
+                self.assertEqual(fen.reserve_browser(neighbour, 'playwright_1')['ip'], '172.30.90.192')
+            self.assertEqual(browser.return_value.close.call_count, 3)
+            self.assertEqual(json.loads((Path(tmp) / 'registry.json').read_text())[RUN]['browsers'], {})
+
     def test_shared_browser_serves_every_user_and_stops_with_the_last(self):
         other = '20261022-120000-89abcdef'
         containers = {}
@@ -262,9 +324,9 @@ module['main']()
             self.assertTrue(first['shared_browser'])
             # Both agents reach the one browser; the run with its own browser is unchanged.
             clients = json.loads((Path(tmp) / 'config/gateway.json').read_text())['clients']
-            self.assertEqual(clients[first['agent_ip']]['browser_ip'], '172.30.90.5')
-            self.assertEqual(clients[second['agent_ip']]['browser_ip'], '172.30.90.5')
-            self.assertEqual(clients[alone['agent_ip']]['browser_ip'], alone['browser_ip'])
+            self.assertEqual(clients[first['agent_ip']]['browsers']['playwright'], '172.30.90.5')
+            self.assertEqual(clients[second['agent_ip']]['browsers']['playwright'], '172.30.90.5')
+            self.assertEqual(clients[alone['agent_ip']]['browsers']['playwright'], alone['browser_ip'])
             self.assertNotIn(first['browser_ip'], clients)
             self.assertEqual(clients['172.30.90.5']['run_id'], 'shared-browser')
             self.assertEqual(fen.browser_container(other), 'fen-browser-shared')
@@ -445,6 +507,210 @@ class BridgeTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+
+def ssh_g(**options):
+    """Fake `ssh -G` output, with the defaults OpenSSH prints for a host absent from the config."""
+    values = {'hostname': None, 'port': '22', 'user': 'operator',
+              'identityfile': ['~/.ssh/id_rsa', '~/.ssh/id_ed25519'],
+              'userknownhostsfile': '~/.ssh/known_hosts ~/.ssh/known_hosts2', **options}
+    lines = [f'{key} {item}' for key, value in values.items() for item in (value if isinstance(value, list) else [value])]
+    return lambda argv0, flag, alias, **kwargs: subprocess.CompletedProcess(
+        [argv0, flag, alias], 0, stdout='\n'.join(line.replace('None', alias) for line in lines) + '\n')
+
+
+class SSHCapabilityTests(unittest.TestCase):
+    def setUp(self):
+        # Short path: macOS per-user temp paths exceed the Unix socket path limit.
+        self.temp = tempfile.TemporaryDirectory(dir='/tmp')
+        self.state, self.home = Path(self.temp.name) / 'state', Path(self.temp.name) / 'home'
+        (self.home / '.ssh').mkdir(parents=True)
+        self.state.mkdir()
+        for patcher in (patch.object(fen, 'STATE', self.state), patch.object(os, 'chown'),
+                        patch.object(fen, 'CFG', {'prefix': '172.30.90', 'egress_prefix': '172.30.91', 'home': str(self.home),
+                                                 'blocked_networks': ['93.184.0.0/16']})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def keygen(self, path, passphrase=''):
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', passphrase, '-f', str(path)], check=True)
+        return ' '.join(Path(str(path) + '.pub').read_text().split()[:2])
+
+    def test_grants_name_ssh_config_hosts(self):
+        with patch.object(fen, 'enabled_mcps', return_value=['playwright']):
+            self.assertEqual(fen.select_capabilities([('add', 'ssh:Demo-Box')], []), ['ssh:demo-box'])
+            self.assertEqual(fen.select_capabilities([('add', 'ssh:build_box.example.com.')], []), ['ssh:build_box.example.com'])
+            self.assertEqual(fen.select_capabilities([('drop', 'ssh:demo-BOX')], ['ssh:demo-box']), [])
+            for name in ('ssh:', 'ssh:-bad', 'ssh:host:2222', 'ssh:*.example.com', 'ssh:a b', 'ssh:user@host'):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Unknown capability'):
+                    fen.select_capabilities([('add', name)], [])
+            with self.assertRaisesRegex(ValueError, 'Manager has not been granted'):
+                fen.select_capabilities([('add', 'ssh:other')], [], ['ssh:demo-box'])
+
+    def test_aliases_resolve_like_the_operators_ssh_with_their_port_user_key_and_known_host(self):
+        box = self.keygen(self.home / 'box-key')
+        self.keygen(self.home / '.ssh/id_ed25519', 'secret')  # a default key the operator unlocks interactively: skipped
+        host_key = self.keygen(Path(self.temp.name) / 'host-key')
+        known = self.home / '.ssh/known_hosts'
+        known.write_text(f'[8.8.4.4]:2222 {host_key}\nother.example {host_key}\n')
+        subprocess.run(['ssh-keygen', '-q', '-H', '-f', str(known)], check=True, capture_output=True)  # hashed, as many hosts keep it
+        scans, run = [], subprocess.run
+        def no_scan(argv, **kwargs):
+            scans.append(argv)
+            return run(argv, **kwargs)
+        with patch.object(fen, 'operator_command', side_effect=ssh_g(
+                    hostname='8.8.4.4', port='2222', user='root', identitiesonly='yes',
+                    identityfile=['~/box-key', '~/.ssh/id_ed25519', '~/.ssh/id_rsa'])) as ssh, \
+                patch.object(fen.subprocess, 'run', side_effect=no_scan):
+            grants = fen.ssh_grants(['mcp:playwright', 'ssh:demo-box'], {})
+        ssh.assert_called_once_with('ssh', '-G', 'demo-box', capture_output=True, text=True)
+        self.assertFalse([argv for argv in scans if argv[0] == 'ssh-keyscan'])
+        self.assertEqual(grants, {'demo-box': {'host': '8.8.4.4', 'port': 2222, 'user': 'root',
+                                                'keys': [str(self.home / 'box-key')], 'public_keys': [box]}})
+        self.assertEqual(fen.known_host_lines(['[8.8.4.4]:2222']), [f'[8.8.4.4]:2222 {host_key}'])
+        # Reused afterwards; adding the grant again re-reads the operator's config.
+        self.assertIs(fen.ssh_grants(['ssh:demo-box'], grants)['demo-box'], grants['demo-box'])
+
+        record = fen.register('codex', '/project', RUN, selected=['ssh:demo-box'])
+        fen.atomic(self.state / 'runs' / RUN / 'run.json', record)
+        record['ssh'] = grants
+        fen.write_client_config(record)
+        config = self.state / 'runs' / RUN / 'config'
+        fen_key = ' '.join((self.state / 'ssh/id_ed25519.pub').read_text().split()[:2])
+        self.assertEqual((config / 'ssh_config').read_text(),
+                         'Host demo-box\n    HostName 8.8.4.4\n    Port 2222\n    User root\n'
+                         f'    IdentityFile /run/fen/{fen.ssh_key_file(box)}\n'
+                         f'    IdentityFile /run/fen/{fen.ssh_key_file(fen_key)}\n    IdentitiesOnly yes\n')
+        self.assertEqual((config / fen.ssh_key_file(box)).read_text(), box + '\n')
+        self.assertEqual((config / 'known_hosts').read_text(), f'[8.8.4.4]:2222 {host_key}\n')
+        self.assertNotIn('PRIVATE', ''.join(p.read_text() for p in config.iterdir() if p.is_file()))
+
+        registry = fen.load(self.state / 'registry.json')
+        registry[RUN]['ssh'] = grants
+        fen.atomic(self.state / 'registry.json', registry)
+        fen.render_registry()
+        client = json.loads((self.state / 'config/gateway.json').read_text())['clients']['172.30.90.20']
+        self.assertEqual(client['ssh'], ['8.8.4.4:2222'])
+        rules = fen.firewall_text()
+        self.assertIn('set ssh_ports { type inet_service; flags interval; auto-merge; elements = { 22, 2222 } }', rules)
+        self.assertIn('ip saddr 172.30.91.2 tcp dport @ssh_ports accept', rules)
+        self.assertIn('ip daddr 172.30.90.2 tcp dport { 8080,8081,8082 } accept', rules)
+
+    def test_ssh_capability_opens_any_host_with_trust_on_first_use(self):
+        with patch.object(fen, 'enabled_mcps', return_value=['playwright']):
+            self.assertEqual(fen.select_capabilities([('add', 'ssh')], []), ['ssh'])
+            with self.assertRaisesRegex(ValueError, 'Manager has not been granted'):
+                fen.select_capabilities([('add', 'ssh')], [], ['ssh:demo-box'])
+        record = fen.register('codex', '/project', RUN, selected=['ssh'])
+        fen.write_client_config(record)
+        ssh_config = (self.state / 'runs' / RUN / 'config/ssh_config').read_text()
+        self.assertEqual(ssh_config, 'Host *\n    UserKnownHostsFile ~/.ssh/known_hosts /run/fen/known_hosts\n'
+                                     '    StrictHostKeyChecking accept-new\n')
+        client = json.loads((self.state / 'config/gateway.json').read_text())['clients']['172.30.90.20']
+        self.assertEqual((client['ssh_any'], client['ssh']), (True, []))
+        self.assertIn('set ssh_ports { type inet_service; flags interval; auto-merge; elements = { 1-65535 } }',
+                      fen.firewall_text())
+
+    def test_unknown_host_keys_are_scanned_on_the_configured_port(self):
+        scans, run = [], subprocess.run
+        def keyscan(argv, **kwargs):
+            if argv[0] != 'ssh-keyscan':
+                return run(argv, **kwargs)
+            scans.append(argv[1:])
+            return subprocess.CompletedProcess(argv, 0, stdout='[8.8.8.8]:2222 ssh-ed25519 AAAAkey\n', stderr='')
+        with patch.object(fen, 'operator_command', side_effect=ssh_g(hostname='8.8.8.8', port='2222')), \
+                patch.object(fen.subprocess, 'run', side_effect=keyscan):
+            grant = fen.resolve_ssh('plain')
+        self.assertEqual(scans, [['-T', '10', '-p', '2222', '8.8.8.8']])
+        self.assertEqual((grant['user'], grant['keys']), ('operator', []))  # Fen's own key only
+        self.assertEqual(fen.known_host_lines(['[8.8.8.8]:2222']), ['[8.8.8.8]:2222 ssh-ed25519 AAAAkey'])
+
+    def test_encrypted_configured_keys_jumps_and_private_hosts_are_refused(self):
+        self.keygen(self.home / 'locked', 'secret')
+        for options, message in (({'hostname': '8.8.8.8', 'identityfile': ['~/locked']}, 'passphrase-protected'),
+                                 ({'hostname': '8.8.8.8', 'proxyjump': 'bastion'}, 'ProxyJump'),
+                                 ({'hostname': '10.0.0.5'}, 'non-public'),
+                                 ({'hostname': '93.184.215.14'}, 'non-public')):  # in CFG blocked_networks
+            with self.subTest(message=message), patch.object(fen, 'operator_command', side_effect=ssh_g(**options)), \
+                    self.assertRaisesRegex(ValueError, message):
+                fen.resolve_ssh('box')
+        self.assertFalse((self.state / 'ssh/known_hosts').exists())
+
+    def test_ssh_networks_let_ssh_reach_chosen_private_ranges(self):
+        for value, message in (('10.0.0.0/8, nonsense', 'not an IPv4 network'), ('172.30.0.0/16', 'overlaps 172.30.90.0/24'),
+                               ('169.254.169.254/32', 'overlaps'), ('127.0.0.0/8', 'overlaps'), ('93.184.1.0/24', 'overlaps')):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                fen.check_ssh_networks(value)
+        fen.CFG['ssh_networks'] = fen.check_ssh_networks(' 100.64.0.0/10 ,192.168.7.0/24')
+        self.assertEqual(fen.CFG['ssh_networks'], '100.64.0.0/10,192.168.7.0/24')
+        tailnet = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('100.115.194.124', 22))]
+        with patch.object(fen.socket, 'getaddrinfo', return_value=tailnet):
+            fen.public_ssh_host('box.ts.net', 22)
+        rules = fen.firewall_text()
+        allow = 'ip saddr 172.30.91.2 ip daddr { 100.64.0.0/10, 192.168.7.0/24 } tcp dport @ssh_ports accept'
+        self.assertIn(allow, rules)
+        self.assertLess(rules.index(allow), rules.index('ip daddr @private4 counter drop'))
+        fen.render_registry()
+        self.assertEqual(json.loads((self.state / 'config/gateway.json').read_text())['ssh_networks'],
+                         ['100.64.0.0/10', '192.168.7.0/24'])
+        fen.CFG['ssh_networks'] = ''
+        self.assertNotIn('ip daddr { ', fen.firewall_text().split('@private4 counter drop')[0].split('chain forward')[1])
+
+    def test_run_ssh_agent_holds_exactly_the_granted_keys_and_closes(self):
+        (self.state / 'runs' / RUN / 'config').mkdir(parents=True)
+        other = self.keygen(self.home / 'box-key')
+        self.enterContext(patch.object(fen, 'MACOS', False))  # the host agent; the macOS VM helper needs Docker
+        agent = fen.SSHAgent({'run_id': RUN})
+        socket_path = self.state / 'runs' / RUN / 'config/ssh-agent.sock'
+        env = {**os.environ, 'SSH_AUTH_SOCK': str(socket_path)}
+        listed = lambda: sorted(' '.join(line.split()[:2]) for line in subprocess.run(
+            ['ssh-add', '-L'], env=env, capture_output=True, text=True).stdout.splitlines())
+        try:
+            fen_key = str(fen.ssh_key())
+            agent.load((fen_key, str(self.home / 'box-key')))
+            self.assertEqual(listed(), sorted([other, ' '.join(Path(fen_key + '.pub').read_text().split()[:2])]))
+            agent.load((fen_key,))
+            self.assertNotIn(other, listed())
+            self.assertEqual(len(listed()), 1)
+        finally:
+            agent.close()
+        self.assertFalse(socket_path.exists())
+        self.assertNotEqual(subprocess.run(['ssh-add', '-L'], env=env, capture_output=True).returncode, 0)
+
+    def test_proxy_command_tunnels_or_reports_the_refusal(self):
+        def serve(reply):
+            listener = socket.create_server(('127.0.0.1', 0))
+            def handle():
+                with listener, listener.accept()[0] as connection:
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        request += connection.recv(4096)
+                    received.append(request)
+                    connection.sendall(reply)
+                    if reply.startswith(b'HTTP/1.1 200'):
+                        while data := connection.recv(4096):
+                            connection.sendall(data)
+            threading.Thread(target=handle, daemon=True).start()
+            return listener.getsockname()[1]
+        script = ('import importlib.util,sys;s=importlib.util.spec_from_file_location("p",sys.argv[1]);'
+                  'm=importlib.util.module_from_spec(s);s.loader.exec_module(m);'
+                  'm.GATEWAY=("127.0.0.1",int(sys.argv[2]));m.main(sys.argv[3:])')
+        received = []
+        port = serve(b'HTTP/1.1 200 Connection established\r\n\r\nSSH-2.0-server\r\n')
+        result = subprocess.run([sys.executable, '-c', script, str(ROOT / 'images/ssh_proxy.py'), str(port), 'h.example', '22'],
+                                input=b'SSH-2.0-client\r\n', capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'SSH-2.0-server\r\nSSH-2.0-client\r\n')
+        self.assertTrue(received[0].startswith(b'CONNECT h.example:22 HTTP/1.1\r\n'))
+        body = b'{"error": "SSH to this host and port is not granted to this agent"}'
+        port = serve(b'HTTP/1.1 403 Forbidden\r\ncontent-length: %d\r\n\r\n%s' % (len(body), body))
+        result = subprocess.run([sys.executable, '-c', script, str(ROOT / 'images/ssh_proxy.py'), str(port), 'h.example', '22'],
+                                input=b'', capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'not granted to this agent', result.stderr)
 
 
 if __name__ == '__main__':

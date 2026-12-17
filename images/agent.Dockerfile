@@ -45,6 +45,20 @@ COPY --chmod=755 github.py /usr/local/bin/gh
 COPY mcp.py /usr/local/lib/fen/mcp.py
 COPY mcp_stdio.py /usr/local/lib/fen/mcp_stdio.py
 COPY mcp_http.py /usr/local/lib/fen/mcp_http.py
+COPY ssh_proxy.py /usr/local/lib/fen/ssh_proxy.py
+# SSH reaches only hosts granted with ssh:NAME, through the gateway, checked
+# against host keys Fen pinned. /run/fen/ssh_config holds each grant's Host
+# block from the operator's ssh config; SSH_AUTH_SOCK is the run's ssh-agent.
+RUN printf '%s\n' \
+      'Include /run/fen/ssh_config' \
+      'Host *' \
+      '    ProxyCommand python3 /usr/local/lib/fen/ssh_proxy.py %h %p' \
+      '    UserKnownHostsFile /run/fen/known_hosts' \
+      '    GlobalKnownHostsFile /run/fen/known_hosts' \
+      '    StrictHostKeyChecking yes' \
+      '    UpdateHostKeys no' \
+      '    CheckHostIP no' \
+      > /etc/ssh/ssh_config.d/fen.conf
 COPY --from=docker:28-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:28-cli /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
 RUN ln -s /run/fen/docker.sock /var/run/docker.sock \

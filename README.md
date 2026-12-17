@@ -48,6 +48,9 @@ cat task.txt | fen write RUN_ID
 fen kill RUN_ID              # Stop the agent and its browser; keep saved MCP results
 fen vnc 1                    # View and control session 1's browser in noVNC
 fen vnc RUN_ID               # Or name the run
+fen vnc 1 playwright_2       # A run's second browser
+fen forward 1 3000           # Open session 1's port 3000 at http://localhost:3000
+fen forward RUN_ID 3000 --local-port 8080
 
 fen manage codex             # Or: fen manage claude
 ```
@@ -66,6 +69,13 @@ carrying a one-time token; on macOS it also opens the URL. Each viewer is a
 Unix socket inside the browser container, so no network path or firewall rule
 is added. Sessions are numbered as in `fen resume`. Run one `fen vnc` per agent to watch several at once; several viewers
 can share one browser. On a remote host, forward the port with `ssh -L`.
+
+`forward` listens on a loopback port (the same port by default, or
+`--local-port`; 0 picks a free one) and carries each connection to that port
+inside the agent container, the same way: one `docker exec` stream per
+connection, with no published port or firewall rule. The server inside can bind
+to `127.0.0.1` or all interfaces. If nothing is listening there, the connection
+closes and `fen` prints the error. Ports below 1024 usually need `--local-port`.
 
 `ls` reports Docker's actual container state. A registry entry whose launcher
 has died and whose container is gone is marked `stale`; clean it up with
@@ -102,6 +112,8 @@ fen manage -a github codex
 fen patch --add docker --drop mcp:gmail RUN_ID
 fen patch -a github -a mcp:gmail fen-RUN_ID
 fen patch -d docker -d github RUN_ID
+fen patch -a ssh:my-server RUN_ID      # a Host from ~/.ssh/config
+fen patch -a ssh RUN_ID                # any public host, with the agent's own keys
 ```
 
 Flags are repeatable and applied in order. `-a` means `--add`, and `-d` means
@@ -114,12 +126,49 @@ current set, while `run` and `manage` start from the default set.
   includes Playwright, OpenAI developer docs, and every MCP with configured
   credentials. Adding an MCP does not provision credentials or start services;
   use `sudo fen up` after configuring a new service.
+* `mcp:NAME_N`, for N from 1 to 9: another copy of a granted MCP, listed to
+  the agent as `NAME_N`. Each `playwright_N` gets its own browser, with its own
+  tabs and logins, even when `share_browser` is on; other copies share their
+  MCP's service and credentials. `fen run -a mcp:playwright_2 -a
+  mcp:playwright_3 claude` gives an agent three browsers. Extra browsers take
+  addresses from a pool of 63 shared by all runs, freed when they are dropped.
+  Run `fen update` once so the firewall admits them.
 * `github`: use the operator's GitHub.com credentials with `gh` and HTTPS Git.
   First run `gh auth login --hostname github.com` on the host as the operator.
   Fen copies the current token into a private per-run file, read by `gh` on each
   invocation. Git's credential helper uses that wrapper too, and GitHub SSH
   remote URLs are rewritten to HTTPS. Repeat `fen patch -a github RUN_ID` to
   refresh an expired or rotated token. Host GitHub configuration is not mounted.
+* `ssh:NAME`: let the agent `ssh NAME` (and `scp`, `rsync`, Git over SSH) the
+  way you would. `NAME` is a `Host` from your `~/.ssh/config`, or a plain
+  hostname. Fen resolves it with `ssh -G` as the operator, so `HostName`,
+  `Port`, `User` and `IdentityFile` all apply, and the agent reaches exactly
+  that host and port. ProxyJump/ProxyCommand hosts, private addresses and
+  passphrase-protected configured keys are refused. Keys stay on the host: each
+  run gets its own `ssh-agent` (`SSH_AUTH_SOCK`) holding the keys your config
+  names for its granted hosts, plus Fen's key (`fen ssh-key` prints it, for
+  hosts that should trust Fen rather than you). The agent can use those keys
+  only on granted hosts, and only while the grant lasts. It cannot copy them.
+  Host keys come from your `known_hosts`, or are scanned on first grant, then
+  pinned in `/var/lib/fen/ssh/known_hosts` (`~/.fen/state/ssh` on macOS); a
+  changed key fails the connection. Edit that file to accept a key you have
+  checked. Adding a grant again (`fen patch -a ssh:NAME`) rereads your config.
+  Granting `github.com` does not change Git's GitHub remotes, which stay on
+  HTTPS for the `github` capability.
+* `ssh`: let the agent SSH to any public host on any port, with whatever keys
+  it has: its own in `~/.ssh` (the shared, persistent home) or Fen's key in the
+  run's `ssh-agent`. Unknown host keys are trusted on first use and remembered
+  in `~/.ssh/known_hosts`; hosts pinned by `ssh:NAME` grants stay pinned.
+  Traffic still goes through the audited relay, and private addresses, blocked
+  networks and monitor policy still apply (see `ssh_networks` below for
+  tailnets and other private ranges). While any run holds `ssh`, the
+  gateway's firewall admits every port for SSH; dropping it closes the run's
+  tunnels to hosts it has no `ssh:NAME` grant for.
+* SSH reaches only public addresses unless you name private IPv4 ranges with
+  `fen config ssh_networks 100.64.0.0/10` (Tailscale's range; comma-separate
+  several, or set it empty to remove them). The gateway and firewall pick
+  it up immediately, for SSH only. Ranges overlapping loopback, link-local
+  (cloud metadata), Fen's own networks or blocked networks are refused.
 * `docker`: forward the host Docker socket at `/var/run/docker.sock`. Docker,
   Compose, and Buildx clients are installed in the image. This grants control
   of the host Docker daemon, including access to host files and networks.
@@ -127,7 +176,8 @@ current set, while `run` and `manage` start from the default set.
 
 Live patches preserve the running container, terminal, and conversation.
 Docker uses a per-run Unix socket relay; dropping it closes existing relay
-connections and prevents new connections. Dropping GitHub removes the supplied
+connections and prevents new connections. Dropping an `ssh:NAME` grant closes
+that host's open SSH connections within about 250 ms. Dropping GitHub removes the supplied
 credential for subsequent commands. Neither drop reverses completed host
 actions or revokes credentials an agent has already copied.
 
@@ -322,7 +372,9 @@ Fen remembers the original source in `/opt/fen/host.json`. A filesystem install
 updates from that exact directory, including uncommitted changes and new files;
 it does not pull Git. Files removed from the source are removed from the installed
 copy. Host settings, credentials, logs and login state are preserved. Editing
-the source takes effect when you run `fen update`.
+the source takes effect when you run `fen update`. Each update (and `fen build`)
+also installs the newest published Claude Code and Codex in the agent images;
+if npm cannot be reached, the versions pinned in `compose.yaml` are used.
 
 To install from a Git repository instead, pass its URL:
 
@@ -470,15 +522,16 @@ flowchart LR
     G -->|MCP| B
     G -->|HTTPS + service credentials| M[Google / Missive containers]
     M -->|HTTP proxy, limited destinations| G
-    G -->|Public TCP 80 / 443| I[Internet / native inference / remote MCPs]
+    G -->|Public TCP 80 / 443, granted SSH| I[Internet / native inference / remote MCPs]
     G --> L[Daily audit JSONL]
     P[Trusted monitor policy] --> G
 ```
 
 * `mcp` is an **internal Docker network**. Agents and browsers have no external network attachment.
 * nftables also blocks direct internet access, private destinations, host access, peer connections, external DNS, UDP, IPv6 and arbitrary TCP tunnels. Removing proxy environment variables cannot open another exit.
-* Only the gateway joins `fen_egress`. It can reach public HTTP/HTTPS and designated DNS resolvers. Blocked CIDRs are checked both in the proxy and against actual packet destinations.
-* Agents reach gateway ports 8080/8081. Only the gateway reaches the browser and credential services. Nothing is published to a host port.
+* Only the gateway joins `fen_egress`. It can reach public HTTP/HTTPS, the ports of granted SSH hosts and designated DNS resolvers. Blocked CIDRs are checked both in the proxy and against actual packet destinations.
+* Agents reach gateway ports 8080/8081, and 8082 for SSH. Only the gateway reaches the browser and credential services. Nothing is published to a host port.
+* The SSH relay accepts `CONNECT HOST:PORT` only from agents with an `ssh:NAME` grant that resolved to that host and port (or the `ssh` capability, for any public host), connects to the public address it checked, and relays bytes without decrypting them. It logs who connected where, for how long and how many bytes moved, never the content.
 * HTTPS is intercepted using a local CA. Agents receive its **public certificate**; only the gateway receives its signing key. Applications with certificate pinning or no HTTP proxy support fail instead of bypassing inspection.
 * The gateway validates upstream certificates, rejects unknown clients, associates source IPs with runs, and authenticates MCP calls with temporary per-run tokens. Browser containers cannot call credential-bearing MCP routes.
 * Agents have disposable writable roots and passwordless sudo, with a bounded set of filesystem/user-management capabilities. By default they receive no network-administration, raw-socket or general system-administration capabilities, host devices, Docker socket, or host administrator files. Explicit `--add docker` grants host Docker access beyond this boundary. Docker's default seccomp/AppArmor confinement and resource limits remain in effect for the agent container.

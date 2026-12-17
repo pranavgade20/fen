@@ -23,7 +23,7 @@ EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
             "node_modules", "dist", ".DS_Store"}
 SUBMODULES = ("vendor/gsuite-mcp", "vendor/missive-mcp")
 PACKAGES = ["docker.io", "docker-compose", "nftables", "openssl", "ca-certificates",
-            "python3", "sudo", "git", "gh", "tmux", "screen"]
+            "python3", "sudo", "git", "gh", "tmux", "screen", "openssh-client"]
 
 
 def command(*args, **kwargs):
