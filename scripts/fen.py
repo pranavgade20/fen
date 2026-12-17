@@ -43,7 +43,12 @@ ADMIN = "" if MACOS else "sudo "  # How to spell administrative commands in mess
 CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
-MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive", "slack")
+MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive", "slack", "slack_user")
+# Every slack-mcp write tool, enabled or not, so turning a flag on in compose.yaml can't skip approval.
+SLACK_WRITE_TOOLS = ["post_message", "add_reaction", "add_reactions", "upload_file",
+                     "create_channel", "set_channel_details", "invite_to_channel"]
+# Configured but never granted by default: slack_user reads Slack as the operator, DMs included.
+OPT_IN_MCPS = ("slack_user",)
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
 # Text settings; slack_mcp_source applies at the next fen build and fen up.
@@ -111,7 +116,8 @@ def capabilities(record):
 
 
 def select_capabilities(changes, current=None, allowed=None):
-    selected = set(current if current is not None else ("mcp:" + name for name in enabled_mcps()))
+    selected = set(current if current is not None else
+                   ("mcp:" + name for name in enabled_mcps() if name not in OPT_IN_MCPS))
     if not isinstance(changes, (list, tuple)) or len(changes) > 128:
         raise ValueError("Expected a list of capability changes (at most 128)")
     custom = custom_mcps()
@@ -1456,6 +1462,8 @@ def enabled_mcps():
         names.append("missive")
     if (STATE / "services/slack/credentials/token").is_file() and CFG.get("slack_mcp_source"):
         names.append("slack")
+    if (STATE / "services/slack-user/credentials/token").is_file() and CFG.get("slack_mcp_source"):
+        names.append("slack_user")
     return names
 
 
@@ -1466,6 +1474,7 @@ def render_registry():
                        "domains": ["googleapis.com", "accounts.google.com"]},
         prefix + ".4": {"name": "missive", "role": "service", "domains": ["public.missiveapp.com"]},
         prefix + ".6": {"name": "slack", "role": "service", "domains": ["slack.com"]},
+        prefix + ".7": {"name": "slack_user", "role": "service", "domains": ["slack.com"]},
     }
     shared = False
     for record in load(STATE / "registry.json", {}).values():
@@ -1508,11 +1517,11 @@ def render_registry():
                       "internal": True, "secret": "gmail-mcp-key", "confirm_tools": ["drive_trash_file", "drive_trash_files"]},
             "missive": {"host": prefix + ".4", "port": 8443, "scheme": "https", "path": "/mcp",
                         "internal": True, "secret": "missive-mcp-key"},
-            # Every slack-mcp write tool, enabled or not, so turning a flag on in compose.yaml can't skip approval.
             "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
-                      "internal": True, "secret": "slack-mcp-key",
-                      "confirm_tools": ["post_message", "add_reaction", "add_reactions", "upload_file",
-                                        "create_channel", "set_channel_details", "invite_to_channel"]},
+                      "internal": True, "secret": "slack-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
+            # slack-mcp refuses writes in user mode; approval is the backstop.
+            "slack_user": {"host": prefix + ".7", "port": 8443, "scheme": "https", "path": "/mcp",
+                           "internal": True, "secret": "slack-user-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
             "airtable": {"host": "mcp.airtable.com", "port": 443, "scheme": "https",
                          "path": "/mcp", "secret": "airtable-token"},
             "fireflies": {"host": "api.fireflies.ai", "port": 443, "scheme": "https",
@@ -1542,7 +1551,7 @@ def firewall_text():
         # replies statelessly: agents and browsers lack NET_RAW and cannot
         # spoof the trusted gateway and service source addresses.
         replies = f"""ip saddr {prefix}.2 tcp sport {{ 8080,8081,8082 }} accept
-  ip saddr {{ {prefix}.3,{prefix}.4,{prefix}.6 }} ip daddr {prefix}.2 tcp sport 8443 accept
+  ip saddr {{ {prefix}.3,{prefix}.4,{prefix}.6,{prefix}.7 }} ip daddr {prefix}.2 tcp sport 8443 accept
   ip saddr {{ {prefix}.5,{prefix}.128-{prefix}.254 }} ip daddr {prefix}.2 tcp sport 8931 accept"""
     else:
         replies = "ct state established,related accept"
@@ -1573,7 +1582,7 @@ table bridge fen {{
   ether type arp accept
   {replies}
   ip daddr {prefix}.2 tcp dport {{ 8080,8081,8082 }} accept
-  ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4,{prefix}.6 }} tcp dport 8443 accept
+  ip saddr {prefix}.2 ip daddr {{ {prefix}.3,{prefix}.4,{prefix}.6,{prefix}.7 }} tcp dport 8443 accept
   ip saddr {prefix}.2 ip daddr {{ {prefix}.5,{prefix}.128-{prefix}.254 }} tcp dport 8931 accept
   counter drop
  }}
@@ -1649,7 +1658,7 @@ def prepare_ca():
     atomic(STATE / "trust/ca.pem", (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
     atomic(STATE / "trust/bundle.pem", CA_BUNDLE.read_text() +
            (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
-    for name, num in (("gmail", 3), ("missive", 4), ("slack", 6)):
+    for name, num in (("gmail", 3), ("missive", 4), ("slack", 6), ("slack-user", 7)):
         tls = private_dir("services/" + name + "/tls", 1000)
         valid = (tls / "server.crt").is_file() and subprocess.run(
             ["openssl", "x509", "-checkend", "2592000", "-noout", "-in", str(tls / "server.crt")],
@@ -1718,9 +1727,10 @@ def init(args):
     private_dir("services/gmail/google", 1000)
     private_dir("services/missive/credentials", 1000)
     private_dir("services/slack/credentials", 1000)
+    private_dir("services/slack-user/credentials", 1000)
     if not (STATE / "control/policy.json").exists():
         atomic(STATE / "control/policy.json", {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}, 0o644)
-    for service in ("gmail", "missive", "slack"):
+    for service in ("gmail", "missive", "slack", "slack-user"):
         path = STATE / "secrets" / (service + "-mcp-key")
         if not path.exists():
             atomic(path, secrets.token_hex(32) + "\n", uid=1000)
@@ -2247,7 +2257,62 @@ def up():
         services.append("missive")
     if "slack" in mcps:
         services.append("slack")
+    if "slack_user" in mcps:
+        services.append("slack-user")
     compose("up", "-d", "--wait", "--wait-timeout", "90", *services)
+
+
+PRESET_NAME = re.compile(r"[a-z][a-z0-9-]{0,63}")
+
+
+def presets_path():
+    return Path.home() / ".fen/presets.json"
+
+
+def load_presets():
+    """Saved fen run argument lists by name, from the operator's own file."""
+    path = presets_path()
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or not all(
+            isinstance(args, list) and all(isinstance(arg, str) for arg in args) for args in data.values()):
+        raise ValueError(f"{path}: expected an object mapping preset names to lists of fen run arguments")
+    return data
+
+
+def preset_command(argv, check_run, commands):
+    ap = argparse.ArgumentParser(prog="fen preset", description="Named fen run command lines. Run one with fen NAME [fen run options].")
+    sub = ap.add_subparsers(dest="action", required=True)
+    p = sub.add_parser("add", help="Save or replace a preset: fen preset add NAME [fen run options] TOOL [ARGS...]")
+    p.add_argument("name")
+    p.add_argument("run", nargs=argparse.REMAINDER)
+    sub.add_parser("list")
+    p = sub.add_parser("remove")
+    p.add_argument("name")
+    args = ap.parse_args(argv)
+    saved = load_presets()
+    if args.action == "list":
+        for name, run in sorted(saved.items()):
+            print(f"{name}: fen run {shlex.join(run)}")
+        return 0
+    if args.action == "remove":
+        if saved.pop(args.name, None) is None:
+            raise ValueError("No preset named " + args.name)
+    else:
+        if not PRESET_NAME.fullmatch(args.name) or args.name in commands:
+            raise ValueError("Use a preset name of lowercase letters, digits and hyphens that isn't a fen command")
+        if args.run and args.run[0] == "--":
+            args.run = args.run[1:]
+        run = check_run(args.run)
+        if run.run_id or run.workspace_pin or run.backend:
+            raise ValueError("Presets cannot set internal options")
+        saved[args.name] = args.run
+    path = presets_path()
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    atomic(path, dict(sorted(saved.items())), 0o600, os.getuid())
+    print(f"Saved {path}.")
+    return 0
 
 
 def main(argv=None):
@@ -2265,6 +2330,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="action", required=True)
     sub.add_parser("mcp", help="Manage MCP definitions in ~/.fen/mcp.json")
+    sub.add_parser("preset", help="Save fen run command lines as named presets in ~/.fen/presets.json; run one with fen NAME")
     p = sub.add_parser("init")
     p.add_argument("--user", required=True)
     p.add_argument("--state", type=Path, default=STATE)
@@ -2325,9 +2391,20 @@ def main(argv=None):
         p.add_argument("--run")
     sub.add_parser("ssh-key", help="Print Fen's SSH public key (created on first use) for hosts granted with -a ssh:NAME")
     p = sub.add_parser("secret")
-    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token"])
+    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", "slack-user-token"])
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
+    if argv and (argv[0] == "preset" or argv[0] not in sub.choices and not argv[0].startswith("-")):
+        # Presets live in the operator's home; with sudo, read them as that user.
+        if os.geteuid() == 0 and not MACOS and os.environ.get("SUDO_UID", "0") != "0":
+            user = pwd.getpwuid(int(os.environ["SUDO_UID"]))
+            return os.execvp("runuser", ["runuser", "-u", user.pw_name, "--", *controller_args(argv)])
+        if argv[0] == "preset":
+            return preset_command(argv[1:], lambda run: ap.parse_args(["run", *run]), sub.choices)
+        saved = load_presets().get(argv[0])
+        if saved is not None:
+            # Extra arguments are fen run options, so they go before the saved agent and its arguments.
+            return main(["run", *argv[1:], *saved])
     args = ap.parse_args(argv)
     dashboard_ui = args.action == "dashboard" and not args.stream
     if dashboard_ui and not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -2447,8 +2524,15 @@ def main(argv=None):
             path = STATE / "services/missive/credentials/token"
         if args.name == "slack-token":
             path = STATE / "services/slack/credentials/token"
+        if args.name == "slack-user-token":
+            if not value.startswith("xoxp-"):
+                raise ValueError("slack-user-token takes a Slack user token (xoxp-)")
+            path = STATE / "services/slack-user/credentials/token"
         atomic(path, value + "\n", uid=1000)
-        print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
+        if args.name == "slack-user-token":
+            print(f"Credential saved. Use {ADMIN}fen up, then grant it per run with -a mcp:slack_user.")
+        else:
+            print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":
         for name in ("oauth-client.json", "token.json"):
             if name == "oauth-client.json" and not (args.directory / name).is_file():

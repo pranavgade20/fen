@@ -372,6 +372,31 @@ module['main']()
             with patch.dict(fen.CFG, egress_prefix='172.30.91'):
                 self.assertIn('172.30.90.6', fen.firewall_text())
 
+    def test_slack_user_is_configured_like_slack_but_never_granted_by_default(self):
+        source = None
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
+                patch.object(fen, 'CFG', {'prefix': '172.30.90', 'egress_prefix': '172.30.91', 'blocked_networks': [],
+                                          'home': tmp, 'slack_mcp_source': tmp}), \
+                patch.object(os, 'chown'), patch.object(fen, 'install_firewall'), \
+                patch.object(fen, 'custom_mcps', return_value={}), patch.object(fen, 'compose') as compose:
+            self.assertNotIn('slack_user', fen.enabled_mcps())
+            with self.assertRaisesRegex(ValueError, 'Unknown capability|not configured'):
+                fen.select_capabilities([('add', 'mcp:slack_user')], [])
+            fen.atomic(Path(tmp) / 'services/slack-user/credentials/token', 'xoxp-person\n')
+            self.assertIn('slack_user', fen.enabled_mcps())
+            self.assertNotIn('mcp:slack_user', fen.select_capabilities([]))
+            self.assertIn('mcp:slack_user', fen.select_capabilities([('add', 'mcp:slack_user')]))
+            self.assertIn('mcp:slack_user', fen.select_capabilities([('add', 'mcp:slack_user')], ['mcp:playwright']))
+            fen.up()
+            self.assertIn('slack-user', compose.call_args.args)
+            fen.render_registry()
+            gateway = json.loads((Path(tmp) / 'config/gateway.json').read_text())
+            self.assertEqual(gateway['clients']['172.30.90.7'], {'name': 'slack_user', 'role': 'service', 'domains': ['slack.com']})
+            self.assertEqual(gateway['mcps']['slack_user'], {'host': '172.30.90.7', 'port': 8443, 'scheme': 'https', 'path': '/mcp',
+                                                             'internal': True, 'secret': 'slack-user-mcp-key',
+                                                             'confirm_tools': fen.SLACK_WRITE_TOOLS})
+            self.assertIn('{ 172.30.90.3,172.30.90.4,172.30.90.6,172.30.90.7 }', fen.firewall_text())
+
     def test_old_runs_reject_patch_before_sending_commands(self):
         with patch.object(fen, 'active_run', return_value={'run_id': RUN}), \
                 patch.object(fen.socket, 'socket') as sock:

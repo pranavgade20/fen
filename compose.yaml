@@ -172,6 +172,35 @@ services:
       timeout: 3s
       retries: 12
 
+  # The same slack-mcp image, reading Slack as the operator with their user token
+  # (DMs included). Read-only; granted per run with -a mcp:slack_user, never by default.
+  slack-user:
+    <<: *restricted
+    profiles: [slack]
+    image: fen-slack:local
+    # Built by the slack service (fen build).
+    pull_policy: never
+    restart: unless-stopped
+    networks:
+      mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.7"}
+    environment:
+      <<: *proxy
+      SLACK_TOKEN_FILE: /credentials/token
+      SLACK_TOKEN_TYPE: user
+      SLACK_READ_CHANNELS: "*"
+    volumes:
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/slack-user/tls:/tls:ro
+      - ${FEN_STATE:-/var/lib/fen}/services/slack-user/credentials:/credentials:ro
+      - ${FEN_STATE:-/var/lib/fen}/secrets/slack-user-mcp-key:/auth/mcp-key:ro
+    mem_limit: 1g
+    cpus: 1
+    healthcheck:
+      test: [CMD, node, -e, "require('https').get('https://127.0.0.1:8443/mcp',{servername:'slack-user',ca:require('fs').readFileSync('/trust/ca.pem')},r=>process.exit(r.statusCode===401?0:1)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
   # fen run allocates a fresh run ID, fixed addresses, and temporary mounts,
   # then executes `docker compose run --rm` using these service definitions.
   codex:

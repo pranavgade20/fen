@@ -121,10 +121,10 @@ Flags are repeatable and applied in order. `-a` means `--add`, and `-d` means
 current set, while `run` and `manage` start from the default set.
 
 * `mcp:NAME`: enable or disable a configured MCP. Built-in names are `playwright`,
-  `openaiDeveloperDocs`, `gmail`, `missive`, `slack`, `airtable`, and `fireflies`.
+  `openaiDeveloperDocs`, `gmail`, `missive`, `slack`, `slack_user`, `airtable`, and `fireflies`.
   Credential-backed MCPs must be configured on the host first. The default
   includes Playwright, OpenAI developer docs, and every MCP with configured
-  credentials. Adding an MCP does not provision credentials or start services;
+  credentials except `slack_user`, which must always be added explicitly. Adding an MCP does not provision credentials or start services;
   use `sudo fen up` after configuring a new service.
 * `mcp:NAME_N`, for N from 1 to 9: another copy of a granted MCP, listed to
   the agent as `NAME_N`. Each `playwright_N` gets its own browser, with its own
@@ -212,6 +212,27 @@ outside the disposable container.
 | `~/.claude-docker` | `/home/claude/.claude` |
 | `~/.antigravity-docker` | `/home/antigravity/.gemini` |
 | Current project directory | `/workspace` |
+
+## Presets
+
+Save a `fen run` command line under a name, then start it with `fen NAME`:
+
+```sh
+fen preset add good-morning -a mcp:slack_user codex '$good-morning'
+fen good-morning              # fen run -a mcp:slack_user codex '$good-morning'
+fen good-morning --detach     # extra fen run options go before the saved ones
+fen preset list
+fen preset remove good-morning
+```
+
+The arguments after the agent name are passed to it as usual, so
+`codex '$good-morning'` opens Codex with `$good-morning` as its first prompt (a
+Codex skill in the shared `~/.codex-docker`). Presets run in the current
+directory unless they include `--workspace`.
+
+Presets are saved in `~/.fen/presets.json` (mode `0600`), as each preset's list of
+`fen run` arguments; they are checked when saved and need no sudo. Names use
+lowercase letters, digits and hyphens and cannot shadow a `fen` command.
 
 ## Register custom MCPs
 
@@ -568,6 +589,7 @@ The following integrations are included:
 | `gmail` | Separate HTTPS container; Gmail, Calendar, Docs, Sheets, Forms and Drive |
 | `missive` | Separate HTTPS container; Missive token stays there |
 | `slack` | Separate HTTPS container; Slack bot token stays there. Reads every channel the bot has been invited to; channel writes only after approval |
+| `slack_user` | Separate HTTPS container; your Slack user token stays there. Reads as you, including DMs and search. Never granted by default |
 | `airtable` | Remote MCP; token injected by gateway |
 | `fireflies` | Remote MCP; token injected by gateway |
 
@@ -580,17 +602,31 @@ sudo fen import-google /secure/path/google
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
 sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
+sudo fen secret slack-user-token < /secure/path/slack-user-token   # xoxp- user token; see below
 sudo fen config slack_mcp_source /home/agent/projects/aisb-bots/slack-mcp
 sudo fen secret airtable-token < /secure/path/airtable-token
 sudo fen secret fireflies-token < /secure/path/fireflies-token
 sudo fen up
 ```
 
-New runs receive the enabled MCPs automatically. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive slack` after changing credentials in already-running services.
+New runs receive the enabled MCPs automatically. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive slack slack-user` after changing credentials in already-running services.
 
 For initial Google authorization, follow the trusted local stdio setup in [the gsuite-mcp README](https://github.com/pranavgade20/gsuite-mcp#readme), then import the resulting token file. Google OAuth remains an interactive account authorization step. OAuth access tokens for remote MCPs may expire; refresh them with their issuer and replace them using `fen secret`. Fen does not currently implement an OAuth refresh manager for Airtable or Fireflies.
 
 Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and responses; create, edit and publish forms; no sharing) and Drive filing (create folder, upload, save Gmail attachment, rename/move own files; `drive.file` scope, no permanent delete or sharing) are enabled. `drive_trash_file` and `drive_trash_files` (own files, restorable for 30 days) are enabled only behind the gateway's confirmation: see [MCP tool confirmation](docs/events-and-control.md#mcp-tool-confirmation). Drive files move as local files: `drive_download_file` results are saved by the MCP bridge (use `save_to`), and `drive_upload_file` takes `read_from: {"content_base64": "/workspace/file.pdf"}`, which the bridge base64-encodes. Email sending and Calendar writes are disabled. Missive drafts and adding shared labels (`add_conversation_labels`, add-only) are enabled and sending is disabled. Slack can create channels, set their purpose and topic, and add existing workspace members to channels (`SLACK_ENABLE_CHANNELS`); posting, reactions and uploads are off. Every Slack write tool is in the gateway's `confirm_tools`, so each call waits for the run's approver (Slack Allow/Deny). It reads the public and private channels the bot has been invited to (not DMs), so `/invite` and removing the bot control access. These flags are in `compose.yaml`. The slack service is built from `slack_mcp_source`, which must be a checkout agents cannot write to (never a run workspace), since that code holds the token; after pulling new slack-mcp code, run `sudo fen build && sudo fen up`. Remote Google setup and arbitrary server-file download tools are disabled to protect the service's credentials.
+
+### Reading Slack as you
+
+`slack_user` runs the same slack-mcp in user mode with your own user token (`xoxp-`), so an agent sees Slack the way you do: every channel, DM and group DM you are in, plus Slack search (which also covers public channels you have not joined). It is read-only: slack-mcp refuses to start in user mode with any write enabled. DMs appear as `@Person` in `list_channels`.
+
+Because this exposes your private messages, it is never part of the default set, even once configured. Grant it to one run at a time and drop it when done:
+
+```sh
+fen run -a mcp:slack_user claude
+fen patch -d mcp:slack_user RUN_ID
+```
+
+Create a separate Slack app for the token, so it can be revoked without touching the bot: in slack-mcp, `user-app.manifest.json` defines one with only user read scopes (`channels`, `groups`, `im`, `mpim` history and read, `users:read`, `files:read`, `search:read`). Create the app from that manifest, choose **Install to Workspace**, copy the **User OAuth Token**, then pipe it into `fen secret slack-user-token` and run `sudo fen up`. It builds from the same `slack_mcp_source` as `slack`. Its traffic is attributed to `slack_user` in the audit log. Revoke the token in the app's settings to cut it off at Slack.
 
 Native Codex/Claude inference URLs and subscription authorization pass through the inspecting proxy. Optional gateway routes `/openai/v1/*` and `/anthropic/v1/*` support API keys installed with `fen secret openai-key` or `fen secret anthropic-key`; they are not substituted for your normal CLI login.
 
