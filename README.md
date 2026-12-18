@@ -549,6 +549,10 @@ The bridge keeps large results out of the model's context. A tool result over 20
 
 The browser shares no files with the agent. Screenshots, downloads and other files Playwright writes stay in the browser container's `/tmp`, and a wrapper there (`images/playwright-files.mjs`) attaches them to the tool result (up to 25 MB each), where the bridge saves them. Files in the workspace cannot be uploaded to pages.
 
+### Browser logins
+
+For sites an agent has to log in to, put the password in `$FEN_STATE/secrets/browser.env` (dotenv, e.g. `CODERBYTE_PASSWORD=...`). Only the gateway reads it; browsers and agents never get the file. To log in, the agent calls `browser_type` (or `browser_fill_form`) with the secret's **name** as the text and a `reason` (which site and task). The gateway asks the run's approver (Slack Allow/Deny), and only on Allow does it put the value into that one call. It also replaces the value (raw, JSON-, JS- and URL-encoded) with `<secret>NAME</secret>` in every browser response, so echoed code and page content don't return it to the agent. After an approved login the value is in that page until it navigates away, so code the agent runs there could read it; that is the accepted exposure for the approved session. See [browser secrets](docs/events-and-control.md#browser-secrets). Changes to the file apply to the next call.
+
 ### Sharing one browser
 
 By default each run gets its own browser with an in-memory profile. To have runs share one browser instead, so agents see the same tabs, cookies and logins:
