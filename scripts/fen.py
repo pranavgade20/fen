@@ -1501,6 +1501,8 @@ def render_registry():
                                         "name": "shared-browser", "role": "browser"}
     atomic(STATE / "config/gateway.json", {
         "clients": clients, "blocked_networks": CFG["blocked_networks"],
+        # Names only: browser calls that use one wait for the run's approver (values stay in the browser).
+        "browser_secrets": browser_secret_names(),
         "ssh_networks": [str(network) for network in ssh_networks()],
         "mcps": {
             # confirm_tools: the gateway asks the run's approver (Slack Allow/Deny) before forwarding.
@@ -1618,6 +1620,21 @@ After=fen-firewall.service
     # Do not restart a required unit: that would stop Docker and unrelated runs.
     command("nft", "-f", STATE / "firewall.nft")
     command("systemctl", "start", "fen-firewall.service")
+
+
+def browser_secret_names():
+    """Variable names in browser-secrets/browser.env (dotenv), the file the browsers pass to --secrets."""
+    try:
+        lines = (STATE / "browser-secrets/browser.env").read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    names = []
+    for line in lines:
+        name = line.split("=", 1)[0].strip() if "=" in line else ""
+        name = name[len("export "):].strip() if name.startswith("export ") else name
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and name not in names:
+            names.append(name)
+    return names
 
 
 def private_dir(relative, uid=0):

@@ -411,6 +411,16 @@ module['main']()
             self.assertFalse(servers['airtable']['enabled'])
 
 
+class BrowserSecretTests(unittest.TestCase):
+    def test_gateway_gets_secret_names_never_values(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)):
+            self.assertEqual(fen.browser_secret_names(), [])
+            (Path(tmp) / 'browser-secrets').mkdir()
+            (Path(tmp) / 'browser-secrets/browser.env').write_text(
+                '# Coderbyte\nCODERBYTE_PASSWORD=hunter2\nexport OTHER_KEY = v\n\nnot a line\n1BAD=x\n')
+            self.assertEqual(fen.browser_secret_names(), ['CODERBYTE_PASSWORD', 'OTHER_KEY'])
+
+
 class ListingTests(unittest.TestCase):
     def test_listing_distinguishes_startup_stale_and_actual_docker_states(self):
         record = {'run_id': RUN, 'agent_container': 'fen-' + RUN, 'tool': 'codex'}

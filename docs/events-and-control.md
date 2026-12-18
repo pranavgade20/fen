@@ -226,3 +226,16 @@ On `allow` the call is forwarded unchanged (`updatedInput` is ignored). On `deny
 a timeout (about an hour), a non-JSON body or a JSON-RPC batch containing such a call, the MCP never receives it: the
 agent gets a tool error (or HTTP 400). Each decision is logged as an `mcp_confirmation` event with the run, MCP, tool and
 outcome.
+
+### Browser secrets
+
+Browser (`playwright`, `playwright_N`) calls are confirmed by content rather than by tool name. `gateway.json` lists the
+variable names in `$FEN_STATE/browser-secrets/browser.env` as `browser_secrets` (names only; the values stay in the
+browser). A `tools/call` whose arguments mention one of those names, `browser-secrets` or `browser.env` (for example
+`browser_type` with text `CODERBYTE_PASSWORD`, or code that reads the file) needs a non-empty `reason` argument (the
+agent's bridge adds it to every browser tool), or it's refused with a tool error asking for one. With a reason, the
+approver is asked with `"permission_mode": "browser_secret"` and `tool_input` = `{"reason", "secrets_used", ...the
+arguments}`; the rest works as above, and the event also lists `secrets`. The gateway removes `reason` from every
+browser call before forwarding it. This catches the normal login path and accidental use; an agent that deliberately
+obfuscates the name in `browser_run_code_unsafe` code could still avoid it, since that tool runs arbitrary code in the
+browser container.

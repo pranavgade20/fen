@@ -412,6 +412,8 @@ class Gateway:
                 if base == "playwright":
                     host = client.get("browsers", {}).get(name)
                     route = host and {"host": host, "port": 8931, "scheme": "http", "path": "/mcp", "internal": True}
+                    # Calls that use a browser secret wait for the approver; `reason` is checked and removed.
+                    flow.metadata["fen_browser_secrets"] = list(self.config.get("browser_secrets") or [])
                 if not route:
                     self.deny(flow, "Unknown MCP", 404)
                     return
@@ -456,7 +458,7 @@ class Gateway:
             self.deny(flow, "Upstream blocked by monitor policy")
             return
         self.active[flow.id] = flow
-        if flow.metadata.get("fen_confirm"):
+        if self.gated(flow):
             req.stream = False  # Buffer the JSON-RPC body so request() can inspect tools/call.
         else:
             req.stream = self.body_tap(self.start_llm(flow, kind), 'request', req) if kind and not websocket else True
@@ -469,8 +471,34 @@ class Gateway:
             capture.request(flow.request.raw_content[:LLM['PAYLOAD_LIMIT']],
                             flow.request.headers.get('content-encoding', ''),
                             len(flow.request.raw_content) > LLM['PAYLOAD_LIMIT'])
-        if flow.metadata.get("fen_confirm") and not flow.response:
+        if self.gated(flow) and not flow.response:
             await self.confirm(flow)
+
+    @staticmethod
+    def gated(flow):
+        return bool(flow.metadata.get("fen_confirm")) or "fen_browser_secrets" in flow.metadata
+
+    @staticmethod
+    def secrets_used(value, names):
+        """Secret names (or the secrets file) mentioned anywhere in a tool call's arguments."""
+        found, stack = set(), [value]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+            elif isinstance(item, str):
+                found.update(name for name in names if name in item)
+                if "browser-secrets" in item or "browser.env" in item:
+                    found.add("browser-secrets file")
+        return sorted(found)
+
+    def tool_error(self, flow, call, text):
+        result = {"isError": True, "content": [{"type": "text", "text": text}]}
+        flow.response = http.Response.make(200, json.dumps({"jsonrpc": "2.0", "id": call.get("id"), "result": result}),
+                                           {"content-type": "application/json", "cache-control": "no-store"})
 
     async def confirm(self, flow):
         """Ask the run's approver before forwarding a tools/call for a route's confirm_tools.
@@ -478,7 +506,9 @@ class Gateway:
         The agent can't skip this: it runs in the gateway, after authentication and before the MCP's
         credential is used. Anything unclear (bad JSON, batches, no approver) is refused.
         """
-        names = set(flow.metadata["fen_confirm"])
+        names = set(flow.metadata.get("fen_confirm") or ())
+        browser = "fen_browser_secrets" in flow.metadata
+        secret_names = flow.metadata.get("fen_browser_secrets") or []
         try:
             raw = flow.request.get_content(strict=False) or b""
         except ValueError:
@@ -493,8 +523,19 @@ class Gateway:
             self.deny(flow, "MCP request body must be JSON", 400)
             return
         messages = body if isinstance(body, list) else [body]
-        calls = [m for m in messages if isinstance(m, dict) and m.get("method") == "tools/call"
-                 and isinstance(m.get("params"), dict) and m["params"].get("name") in names]
+        tool_calls = [m for m in messages if isinstance(m, dict) and m.get("method") == "tools/call"
+                      and isinstance(m.get("params"), dict)]
+        reasons = {}
+        if browser:
+            # The agent's bridge adds an optional `reason` to every browser tool; Playwright doesn't know it.
+            for m in tool_calls:
+                arguments = m["params"].get("arguments")
+                if isinstance(arguments, dict) and "reason" in arguments:
+                    reasons[id(m)] = arguments.pop("reason")
+            if reasons:
+                flow.request.set_content(json.dumps(body).encode())
+        used = {id(m): self.secrets_used(m["params"].get("arguments"), secret_names) for m in tool_calls} if browser else {}
+        calls = [m for m in tool_calls if m["params"].get("name") in names or used.get(id(m))]
         if not calls:
             return
         if isinstance(body, list):
@@ -504,16 +545,28 @@ class Gateway:
         mcp, tool = flow.metadata.get("fen_mcp"), call["params"]["name"]
         arguments = call["params"].get("arguments")
         arguments = arguments if isinstance(arguments, dict) else {}
-        decision = await self.ask_approver(flow, {"tool_name": f"mcp__{mcp}__{tool}", "tool_input": arguments,
-                                                  "mcp_server": mcp, "permission_mode": "mcp_confirmation"})
+        secrets = used.get(id(call))
+        if secrets:
+            reason = reasons.get(id(call))
+            if not isinstance(reason, str) or not reason.strip():
+                self.log(flow, "mcp_confirmation", mcp=mcp, mcp_tool=tool, secrets=secrets, behavior="deny")
+                self.tool_error(flow, call, "Not run: this call uses the browser secret(s) " + ", ".join(secrets) +
+                                ". Repeat it with a `reason` argument saying which site and task the login is for; "
+                                "a person is then asked to Allow or Deny.")
+                return
+            request = {"tool_name": f"mcp__{mcp}__{tool}", "mcp_server": mcp, "permission_mode": "browser_secret",
+                       "tool_input": {"reason": reason.strip()[:1000], "secrets_used": secrets, **arguments}}
+        else:
+            request = {"tool_name": f"mcp__{mcp}__{tool}", "tool_input": arguments,
+                       "mcp_server": mcp, "permission_mode": "mcp_confirmation"}
+        decision = await self.ask_approver(flow, request)
         allowed = decision.get("behavior") == "allow"
-        self.log(flow, "mcp_confirmation", mcp=mcp, mcp_tool=tool, behavior="allow" if allowed else "deny")
+        self.log(flow, "mcp_confirmation", mcp=mcp, mcp_tool=tool, behavior="allow" if allowed else "deny",
+                 **({"secrets": secrets} if secrets else {}))
         if allowed:
             return
         message = decision.get("message") or "Denied"
-        result = {"isError": True, "content": [{"type": "text", "text": f"Not run: this tool needs a person's confirmation. {message}"}]}
-        flow.response = http.Response.make(200, json.dumps({"jsonrpc": "2.0", "id": call.get("id"), "result": result}),
-                                           {"content-type": "application/json", "cache-control": "no-store"})
+        self.tool_error(flow, call, f"Not run: this tool needs a person's confirmation. {message}")
 
     async def ask_approver(self, flow, request):
         run_id = (flow.metadata.get("fen_client") or {}).get("run_id") or ""

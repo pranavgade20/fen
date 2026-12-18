@@ -104,9 +104,9 @@ class BridgeTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_bridge(self, *messages, token='agent-key'):
+    def run_bridge(self, *messages, token='agent-key', name='airtable'):
         out = []
-        instance = bridge.Bridge('airtable', token, '127.0.0.1', self.server.server_port,
+        instance = bridge.Bridge(name, token, '127.0.0.1', self.server.server_port,
                                  output=self.workspace / '.fen/mcp-output',
                                  roots=(self.workspace, self.root / 'tmp'), write=out.append)
         start = [{'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {}},
@@ -133,6 +133,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(posted[1]['MCP-Protocol-Version'], '2025-06-18')
         self.assertEqual(Server.seen[-1][0], 'DELETE')
         self.assertIn('notifications/progress', [m.get('method') for m in out])
+
+    def test_only_browser_tools_gain_a_reason_and_it_is_forwarded(self):
+        listing = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        replies, _ = self.run_bridge(listing)
+        self.assertNotIn('reason', replies[1]['result']['tools'][0]['inputSchema']['properties'])
+        Server.seen.clear()
+        replies, _ = self.run_bridge(listing, self.call(2, 'small', body='X', reason='Log in to example.com'),
+                                     name='playwright_2')
+        self.assertIn('reason', replies[1]['result']['tools'][0]['inputSchema']['properties'])
+        sent = [m for m, _ in Server.seen if isinstance(m, dict) and m.get('method') == 'tools/call']
+        self.assertEqual(sent[0]['params']['arguments'].get('reason'), 'Log in to example.com')
 
     def test_large_result_is_saved_with_summary(self):
         replies, _ = self.run_bridge(self.call(1, 'list_records', table='People'))

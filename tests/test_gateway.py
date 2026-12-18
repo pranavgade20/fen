@@ -325,6 +325,43 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(f.response)
         self.assertEqual(self.asked, [])
 
+    async def browser_call(self, arguments, name='browser_type', secrets=('CODERBYTE_PASSWORD',)):
+        self.g.config['browser_secrets'] = list(secrets)
+        f = self.flow('/mcp/playwright')
+        f.request.content = json.dumps({'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+                                        'params': {'name': name, 'arguments': arguments}}).encode()
+        await self.g.requestheaders(f)
+        self.assertFalse(f.request.stream)
+        await self.g.request(f)
+        return f
+
+    async def test_browser_secret_use_needs_a_reason_then_the_approver(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'allow'}})
+        f = await self.browser_call({'element': 'Password', 'ref': 'e9', 'text': 'CODERBYTE_PASSWORD'})
+        self.assertIn('reason', json.loads(f.response.content)['result']['content'][0]['text'])
+        self.assertEqual(self.asked, [])
+        f = await self.browser_call({'element': 'Password', 'ref': 'e9', 'text': 'CODERBYTE_PASSWORD',
+                                     'reason': 'Coderbyte login to fetch submissions'})
+        self.assertIsNone(f.response)
+        self.assertNotIn('reason', json.loads(f.request.content)['params']['arguments'])
+        self.assertEqual(self.asked[0]['permission_mode'], 'browser_secret')
+        self.assertEqual(self.asked[0]['tool_input']['reason'], 'Coderbyte login to fetch submissions')
+        self.assertEqual(self.asked[0]['tool_input']['secrets_used'], ['CODERBYTE_PASSWORD'])
+
+    async def test_browser_secret_denied_or_hidden_in_code_is_refused(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'deny', 'message': 'No.'}})
+        f = await self.browser_call({'code': "require('fs').readFileSync('/browser-secrets/browser.env')", 'reason': 'x'},
+                                    name='browser_run_code_unsafe')
+        self.assertIn('No.', json.loads(f.response.content)['result']['content'][0]['text'])
+        self.assertEqual(self.asked[0]['tool_input']['secrets_used'], ['browser-secrets file'])
+
+    async def test_browser_calls_without_secrets_pass_and_lose_reason(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'deny'}})
+        f = await self.browser_call({'url': 'https://example.com', 'reason': 'just looking'}, name='browser_navigate')
+        self.assertIsNone(f.response)
+        self.assertEqual(json.loads(f.request.content)['params']['arguments'], {'url': 'https://example.com'})
+        self.assertEqual(self.asked, [])
+
     async def test_routes_without_confirm_tools_still_stream(self):
         f = self.flow('/mcp/gmail')
         await self.g.requestheaders(f)
