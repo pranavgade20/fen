@@ -172,29 +172,21 @@ services:
       timeout: 3s
       retries: 12
 
-  # The same slack-mcp image, reading Slack as the operator with their user credentials
-  # (DMs included). Optional unsent drafts. Granted per run with -a mcp:slack_user.
+  # Web sessions only. Granted per run with -a mcp:slack_user.
   slack-user:
     <<: *restricted
-    profiles: [slack]
-    image: fen-slack:local
-    # Built by the slack service (fen build).
-    pull_policy: never
+    profiles: [slack-user]
+    image: fen-slack-user:local
+    build: {context: ./images, dockerfile: slack-user.Dockerfile}
     restart: unless-stopped
     networks:
       mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.7"}
     environment:
       <<: *proxy
-      # Per-workspace files from fen secret slack-user-token / slack-user-session.
-      SLACK_TOKEN_DIR: /credentials
-      SLACK_SESSION_DIR: /sessions
-      SLACK_TOKEN_TYPE: user
-      SLACK_READ_CHANNELS: "*"
       FEN_SLACK_USER_DRAFTS: "${FEN_SLACK_USER_DRAFTS:-false}"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_STATE:-/var/lib/fen}/services/slack-user/tls:/tls:ro
-      - ${FEN_STATE:-/var/lib/fen}/services/slack-user/credentials:/credentials:ro
       - ${FEN_STATE:-/var/lib/fen}/services/slack-user/sessions:/sessions:ro
       - ${FEN_STATE:-/var/lib/fen}/secrets/slack-user-mcp-key:/auth/mcp-key:ro
     mem_limit: 1g

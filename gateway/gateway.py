@@ -83,7 +83,7 @@ def redact_headers(headers):
 
 
 def slack_user_allowed(client, req):
-    """Restrict the whole user service, including requests outside SlackClient."""
+    """Allow only workspace web API calls and private file downloads."""
     if req.scheme != "https" or req.port != 443 or "upgrade" in req.headers:
         return False
     host = req.host.lower()
@@ -91,16 +91,15 @@ def slack_user_allowed(client, req):
     if host == "files.slack.com":
         return (req.method == "GET" and path.startswith("/files-pri/")
                 and ".." not in path and "%2e" not in path.lower())
-    if host != "slack.com" and not re.fullmatch(r"[a-z0-9-]+\.slack\.com", host):
+    if (req.method != "POST" or req.path != path or not path.startswith("/api/")
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.slack\.com", host)):
         return False
     if path == "/api/drafts.create":
-        return (client.get("drafts") is True and host != "slack.com"
-                and req.method == "POST" and req.path == path)
+        return client.get("drafts") is True
     # Live patches from pre-upgrade controllers rewrite the registry without
     # "reads". A supplied list can narrow the image's read policy, never expand it.
     method = path.removeprefix("/api/")
-    return (req.method in ("GET", "POST") and path.startswith("/api/")
-            and method in SLACK_USER_READS and method in client.get("reads", SLACK_USER_READS))
+    return method in SLACK_USER_READS and method in client.get("reads", SLACK_USER_READS)
 
 
 class Gateway:

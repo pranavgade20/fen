@@ -8,7 +8,6 @@ RUN npm run build && npm prune --omit=dev
 FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=build /app /app
-COPY slack-host-network.mjs /app/host-network.mjs
-COPY slack-session.mjs slack-drafts.mjs slack-reads.json /app/
+COPY slack-host-network.mjs slack-bot.mjs /app/
 USER node
-CMD ["node", "host-network.mjs"]
+CMD ["node", "slack-bot.mjs"]

@@ -138,25 +138,27 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
 
         draft = 'https://example.slack.com/api/drafts.create'
         # A live patch by a pre-upgrade controller restores this older registry shape.
-        for method in ('users.list', 'users.conversations', 'conversations.history', 'conversations.replies', 'search.messages'):
-            self.assertTrue(await allowed('https://slack.com/api/' + method), method)
+        for method in ('users.list', 'users.conversations', 'conversations.history', 'conversations.replies',
+                       'search.messages', 'files.info'):
+            self.assertTrue(await allowed('https://example.slack.com/api/' + method), method)
         self.assertFalse(await allowed(draft))
         self.assertFalse(await allowed('https://slack.com/api/chat.postMessage'))
         self.g.clients[ip]['reads'] = ['conversations.history', 'chat.postMessage']
-        self.assertFalse(await allowed('https://slack.com/api/users.list'))
+        self.assertFalse(await allowed('https://example.slack.com/api/users.list'))
         for enabled in (True, False):
             self.g.clients[ip]['drafts'] = enabled
             self.assertEqual(await allowed(draft), enabled)
             self.assertFalse(await allowed(draft, 'GET'))
             self.assertFalse(await allowed(draft + '?send=true'))
-            for url in ['https://hooks.slack.com/services/test', 'https://slack.com/api/chat.postMessage',
+            for url in ['https://hooks.slack.com/services/test', 'https://example.slack.com/api/chat.postMessage',
+                        'https://slack.com/api/conversations.history', 'https://example.slack.com/api/conversations.history?send=true',
                         'https://example.slack.com/api/chat.scheduleMessage', 'https://example.slack.com/api/drafts.send',
-                        'https://slack.com/api/files.completeUploadExternal', 'https://slack.com/api/unknown',
-                        'https://slack.com/api/conversations.history/../chat.postMessage',
-                        'http://slack.com/api/conversations.history', 'https://files.slack.com/upload/v1/test']:
+                        'https://example.slack.com/api/files.completeUploadExternal', 'https://example.slack.com/api/unknown',
+                        'https://example.slack.com/api/conversations.history/../chat.postMessage',
+                        'http://example.slack.com/api/conversations.history', 'https://files.slack.com/upload/v1/test']:
                 for method in ('GET', 'POST'):
                     self.assertFalse(await allowed(url, method), (method, url))
-            self.assertTrue(await allowed('https://slack.com/api/conversations.history?channel=C1', 'GET'))
+            self.assertFalse(await allowed('https://example.slack.com/api/conversations.history', 'GET'))
             self.assertTrue(await allowed('https://example.slack.com/api/conversations.history'))
             self.assertTrue(await allowed('https://files.slack.com/files-pri/T-F/download/example', 'GET'))
             self.assertFalse(await allowed('https://files.slack.com/files-pri/T-F/download/example'))

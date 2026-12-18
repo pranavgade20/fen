@@ -49,9 +49,7 @@ SLACK_WRITE_TOOLS = ["post_message", "add_reaction", "add_reactions", "upload_fi
                      "create_channel", "set_channel_details", "invite_to_channel"]
 # Configured but never granted by default: slack_user reads Slack as the operator, DMs included.
 OPT_IN_MCPS = ("slack_user",)
-# OAuth tokens and optional web sessions share the same workspace names.
 SLACK_WORKSPACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
-SLACK_USER_SECRETS = {"slack-user-token": "credentials", "slack-user-session": "sessions"}
 SLACK_USER_READS = json.loads((ROOT / "images/slack-reads.json").read_text())
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each",
@@ -1467,7 +1465,7 @@ def enabled_mcps():
         names.append("missive")
     if (STATE / "services/slack/credentials/token").is_file() and CFG.get("slack_mcp_source"):
         names.append("slack")
-    if slack_workspaces() and CFG.get("slack_mcp_source"):
+    if slack_workspaces():
         names.append("slack_user")
     return names
 
@@ -1525,9 +1523,9 @@ def render_registry():
                         "internal": True, "secret": "missive-mcp-key"},
             "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
                       "internal": True, "secret": "slack-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
-            # The gateway also restricts the user service's outbound Slack methods.
+            # Only the bot has tools that can send. The gateway also restricts user service egress.
             "slack_user": {"host": prefix + ".7", "port": 8443, "scheme": "https", "path": "/mcp",
-                           "internal": True, "secret": "slack-user-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
+                           "internal": True, "secret": "slack-user-mcp-key"},
             "airtable": {"host": "mcp.airtable.com", "port": 443, "scheme": "https",
                          "path": "/mcp", "secret": "airtable-token"},
             "fireflies": {"host": "api.fireflies.ai", "port": 443, "scheme": "https",
@@ -1734,8 +1732,7 @@ def init(args):
     private_dir("services/gmail/google", 1000)
     private_dir("services/missive/credentials", 1000)
     private_dir("services/slack/credentials", 1000)
-    for folder in SLACK_USER_SECRETS.values():
-        private_dir("services/slack-user/" + folder, 1000)
+    private_dir("services/slack-user/sessions", 1000)
     if not (STATE / "control/policy.json").exists():
         atomic(STATE / "control/policy.json", {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}, 0o644)
     for service in ("gmail", "missive", "slack", "slack-user"):
@@ -2256,15 +2253,12 @@ def configure(name=None, value=None):
 
 
 def slack_workspaces():
-    """Workspaces with OAuth, a direct session, or both."""
-    names = set()
-    for folder in SLACK_USER_SECRETS.values():
-        try:
-            names.update(path.name for path in (STATE / "services/slack-user" / folder).iterdir()
-                         if SLACK_WORKSPACE.fullmatch(path.name) and path.is_file())
-        except OSError:
-            pass
-    return sorted(names)
+    """Each private web session file defines a workspace."""
+    directory = STATE / "services/slack-user/sessions"
+    if not directory.is_dir():
+        return []
+    return sorted(path.name for path in directory.iterdir()
+                  if SLACK_WORKSPACE.fullmatch(path.name) and not path.is_symlink() and path.is_file())
 
 
 def slack_session(value):
@@ -2294,6 +2288,9 @@ def up():
         services.append("slack")
     if "slack_user" in mcps:
         services.append("slack-user")
+    else:
+        # Compose otherwise leaves an old container running with its cached credentials.
+        compose("stop", "slack-user")
     compose("up", "-d", "--wait", "--wait-timeout", "90", *services)
 
 
@@ -2426,8 +2423,8 @@ def main(argv=None):
         p.add_argument("--run")
     sub.add_parser("ssh-key", help="Print Fen's SSH public key (created on first use) for hosts granted with -a ssh:NAME")
     p = sub.add_parser("secret")
-    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", *SLACK_USER_SECRETS])
-    p.add_argument("workspace", nargs="?", help="Slack user token or session only: the workspace's short name, e.g. lisa")
+    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", "slack-user-session"])
+    p.add_argument("workspace", nargs="?", help="Short workspace name for slack-user-session, e.g. lisa")
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
     if argv and (argv[0] == "preset" or argv[0] not in sub.choices and not argv[0].startswith("-")):
@@ -2485,7 +2482,7 @@ def main(argv=None):
     elif args.action == "config":
         configure(args.name, args.value)
     elif args.action == "build":
-        profiles = ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "runs", "tools"]
+        profiles = ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "slack-user", "runs", "tools"]
         compose(*(arg for profile in profiles for arg in ("--profile", profile)), "build",
                 env=os.environ | latest_cli_versions())
     elif args.action == "up":
@@ -2550,8 +2547,8 @@ def main(argv=None):
     elif args.action == "ssh-key":
         print(ssh_key().with_suffix(".pub").read_text(), end="")
     elif args.action == "secret":
-        if (args.name in SLACK_USER_SECRETS) != bool(args.workspace):
-            raise ValueError("Only slack-user-token and slack-user-session take a workspace name" if args.workspace
+        if (args.name == "slack-user-session") != bool(args.workspace):
+            raise ValueError("Only slack-user-session takes a workspace name" if args.workspace
                              else f"Name the workspace: fen secret {args.name} NAME (for example lisa)")
         if args.workspace and not SLACK_WORKSPACE.fullmatch(args.workspace):
             raise ValueError("Workspace names use a-z, 0-9 and -, starting with a letter")
@@ -2570,19 +2567,14 @@ def main(argv=None):
         if args.name == "slack-token":
             path = STATE / "services/slack/credentials/token"
         if args.workspace:
-            if args.name == "slack-user-token" and not value.startswith("xoxp-"):
-                raise ValueError("slack-user-token takes a Slack user token (xoxp-)")
-            path = STATE / "services/slack-user" / SLACK_USER_SECRETS[args.name] / args.workspace
+            path = STATE / "services/slack-user/sessions" / args.workspace
         atomic(path, value, uid=1000)
         if args.workspace:
-            # The service reads its credentials at startup.
-            if CFG.get("slack_mcp_source"):
-                up()
-                compose("restart", "slack-user")
-            kind = args.name.removeprefix("slack-user-")
-            print(f"Saved the {args.workspace} {kind}. slack_user reads {', '.join(slack_workspaces())}. "
-                  "Grant it per run with -a mcp:slack_user." + ("" if CFG.get("slack_mcp_source") else
-                                                                 f" Set slack_mcp_source, then run {ADMIN}fen build and {ADMIN}fen up."))
+            # The service reads its sessions at startup.
+            up()
+            compose("restart", "slack-user")
+            print(f"Saved the {args.workspace} session. slack_user reads {', '.join(slack_workspaces())}. "
+                  "Grant it per run with -a mcp:slack_user.")
         else:
             print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":

@@ -374,7 +374,7 @@ cd ~/projects/fen
 ./install.sh
 ```
 
-The Google and Missive MCPs are submodules in `vendor/` ([gsuite-mcp](https://github.com/pranavgade20/gsuite-mcp), [missive-mcp](https://github.com/pranavgade20/missive-mcp)). The Slack MCP is built from a slack-mcp checkout elsewhere on the host; see [MCPs](#mcps). In an existing clone, run `git submodule update --init` after pulling.
+The Google and Missive MCPs are submodules in `vendor/` ([gsuite-mcp](https://github.com/pranavgade20/gsuite-mcp), [missive-mcp](https://github.com/pranavgade20/missive-mcp)). Fen includes the Slack user MCP. Only the [Slack bot](#mcps) requires a separate slack-mcp checkout on the host. In an existing clone, run `git submodule update --init` after pulling.
 
 The installer requests sudo automatically, installs host dependencies, copies
 the source into `/opt/fen`, builds the images, generates the host CA and service
@@ -601,9 +601,10 @@ sudo fen import-google /secure/path/google
 
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
-sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
-sudo fen secret slack-user-token lisa < /secure/path/token   # xoxp- user token, one per workspace; see below
+sudo fen secret slack-user-session lisa < /secure/path/slack-session.json
+# Optional Slack bot
 sudo fen config slack_mcp_source /home/agent/projects/aisb-bots/slack-mcp
+sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
 sudo fen secret airtable-token < /secure/path/airtable-token
 sudo fen secret fireflies-token < /secure/path/fireflies-token
 sudo fen up
@@ -617,7 +618,7 @@ Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and 
 
 ### Reading Slack as you
 
-`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. The service runs the same `slack_mcp_source` as the bot, with its own credentials, cache per workspace and audit identity. It is read-only by default. The gateway blocks sending, scheduling and uploading through `slack_user` even when drafts are enabled.
+`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds this service from [its own source](images/slack-user.mjs). It connects directly to each workspace using a Slack web session. No Slack app installation or external checkout is required. It is read-only by default. The gateway blocks sending, scheduling and uploading through `slack_user` even when drafts are enabled.
 
 Grant it explicitly to one run at a time. One grant covers all configured workspaces. Use each tool's `workspace` argument to select one.
 
@@ -626,9 +627,7 @@ fen run -a mcp:slack_user claude
 fen patch -d mcp:slack_user RUN_ID
 ```
 
-**User OAuth.** For each workspace, create a separate Slack app from `user-app.manifest.json` in slack-mcp. It requests only user read scopes. Choose **Install to Workspace**, copy the **User OAuth Token** (`xoxp-`), then pipe it into `fen secret slack-user-token NAME`. For example, `pbpaste | fen secret slack-user-token lisa` saves it under `services/slack-user/credentials/lisa` and restarts the service.
-
-**Optional direct Slack reads.** Save a web session under the same short name to enable fallback, or use a session alone for a workspace without an OAuth app. Keep the input file private and outside the checkout. Supply the workspace subdomain, the web token, and just the value of the `d` cookie with its existing percent encoding. The following values are placeholders.
+**Set up one session per workspace.** Keep the input file private and outside the checkout. Supply the workspace subdomain, the web token and just the value of the `d` cookie with its existing percent encoding. The following values are placeholders.
 
 ```json
 {
@@ -642,11 +641,11 @@ fen patch -d mcp:slack_user RUN_ID
 sudo fen secret slack-user-session lisa < /secure/path/slack-session.json
 ```
 
-Fen stores this file under `services/slack-user/sessions/lisa` with mode 0600 and restarts `slack-user`. Use credentials for the same account and workspace under each name. A web session can have broader privileges than a read-only app. Fen restricts the session to the [allowed read methods](images/slack-reads.json) and optional draft creation. File downloads require OAuth. The external `SlackClient` must support the `fetch` option.
+Fen stores the session under `services/slack-user/sessions/lisa` with mode 0600 and restarts `slack-user`. Repeat with a different short name for each workspace. The service and gateway both enforce the [allowed read methods](images/slack-reads.json). Downloads use the same session and are limited to private Slack files shared in a readable conversation.
 
-With both credentials installed, Fen tries OAuth first and retries a supported read once via the workspace API on network failures, HTTP 5xx or transient Slack errors. Access denials, invalid credentials, rate limits and invalid requests pass through. With only a session, supported reads go straight to the workspace API.
+Run the secret command again to replace an expired session. To remove a workspace, delete its session file on the host and restart `slack-user`. If you removed the last session, run `sudo fen up` to stop the service.
 
-Run the same secret command again to replace expired credentials. To remove a workspace, delete both of its credential files if present and restart `slack-user`. OAuth tokens and browser sessions have separate lifetimes. Revoke the app token and sign out of the corresponding Slack session to invalidate both at Slack.
+**Migrating from user OAuth.** Set up a web session for each workspace you want to keep. Existing sessions carry over during `fen update`. Workspaces with only a user OAuth token become unavailable. Fen leaves old files in `services/slack-user/credentials/` untouched and excludes them from the container. After verifying access, revoke any obsolete user tokens and remove their files. The separate bot keeps its own configuration.
 
 #### Optional Slack drafts
 
@@ -659,7 +658,7 @@ sudo fen up
 
 This exposes `create_draft` to runs with `mcp:slack_user`. Supply `workspace`, an existing channel or DM ID in `channel_id`, plain `text`, and optionally the parent message's `thread_ts`. The draft stays in Slack for you to review, edit and send manually. Fen never retries a draft request. If Slack returns no draft ID, check **Drafts & sent** before trying again. The web client's `drafts.create` method is undocumented and may change.
 
-To turn drafting off, run `sudo fen config slack_user_drafts false` and `sudo fen up`. The setting applies to all workspaces with a session. OAuth-only workspaces stay read-only.
+To turn drafting off, run `sudo fen config slack_user_drafts false` and `sudo fen up`. The setting applies to every configured workspace.
 
 The bot is a separate grant. To exclude its approval-gated sending tools from a run, use `fen run -d mcp:slack -a mcp:slack_user codex` when the bot is configured.
 
@@ -706,8 +705,8 @@ python3 -m unittest discover -s tests -p test_install.py -v
 python3 -m unittest discover -s tests -p test_capabilities.py -k slack -v
 node --test tests/slack-session.test.mjs
 
-# After building the optional Slack image, exercise its slack-mcp checkout offline.
-sudo docker run --rm -i --network none fen-slack:local node --input-type=module < tests/slack-image.mjs
+# After fen build, exercise every Slack user tool offline.
+sudo docker run --rm -i --network none fen-slack-user:local node --input-type=module < tests/slack-image.mjs
 
 # On an initialized Docker host:
 sudo docker run --rm --network none --entrypoint python \

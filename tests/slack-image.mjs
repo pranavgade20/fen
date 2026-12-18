@@ -1,21 +1,14 @@
-// Run on stdin in fen-slack:local with --network none. Exercise the actual
-// external slack-mcp config, client and tool via the SDK, without credentials.
+// Run on stdin in fen-slack-user:local with --network none. Drive the real
+// MCP server and SDK with simulated Slack responses and no live credentials.
 import assert from 'node:assert/strict';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {InMemoryTransport} from '@modelcontextprotocol/sdk/inMemory.js';
-import {loadConfig} from './dist/src/config.js';
-import {SlackClient} from './dist/src/client.js';
-import {createServer, newCache} from './dist/src/server.js';
-import {loadSlack, workspaceClient} from './slack-session.mjs';
-import {registerDraftTool} from './slack-drafts.mjs';
+import {loadSessions} from './slack-session.mjs';
+import {userService} from './slack-user.mjs';
 
 const root = mkdtempSync('/tmp/slack-image-');
-const env = {SLACK_TOKEN_TYPE: 'user', SLACK_READ_CHANNELS: '*',
-  SLACK_TOKEN_DIR: root + '/tokens', SLACK_SESSION_DIR: root + '/sessions'};
-mkdirSync(env.SLACK_TOKEN_DIR);
-mkdirSync(env.SLACK_SESSION_DIR);
-writeFileSync(env.SLACK_SESSION_DIR + '/example', JSON.stringify({
+writeFileSync(root + '/example', JSON.stringify({
   subdomain: 'example-team', token: 'xoxc-fake', cookie: 'xoxd-fake%3D',
 }), {mode: 0o600});
 
@@ -62,43 +55,106 @@ async function checkDrafts(client, log) {
   }
 }
 
-async function check(oauth, drafts) {
-  if (oauth) writeFileSync(env.SLACK_TOKEN_DIR + '/example', 'xoxp-fake', {mode: 0o600});
+const reads = ['list_channels', 'find_users', 'read_channel', 'read_thread', 'export_channels', 'download_file', 'search_messages'];
+
+async function checkReads(client) {
   const calls = [];
+  const parent = {user: 'U123', text: 'parent', ts: '1720000000.000001', reply_count: 1};
+  const reply = {user: 'U123', text: 'reply', ts: '1720000001.000001', thread_ts: parent.ts};
+  const older = {user: 'U123', text: 'older', ts: '1710000000.000001', files: [{id: 'F123', name: 'report.txt'}]};
+  const page = (fields, next_cursor = '') => Response.json({ok: true, ...fields, response_metadata: {next_cursor}});
   globalThis.fetch = async (...args) => {
     const req = new Request(...args);
     const url = new URL(req.url);
-    calls.push(url.host);
-    if (url.host === 'slack.com') {
-      assert.ok(oauth);
-      assert.equal(req.headers.get('cookie'), null);
-      return new Response(null, {status: 503});
-    }
-    assert.equal(url.origin, 'https://example-team.slack.com');
     assert.equal(req.headers.get('cookie'), 'd=xoxd-fake%3D');
-    assert.equal(req.headers.get('authorization'), null);
-    assert.equal((await req.formData()).get('token'), 'xoxc-fake');
-    return Response.json({ok: true, channels: [], members: [], user_id: 'U01234567',
-      team_id: 'T01234567', response_metadata: {next_cursor: ''}});
+    assert.equal(req.redirect, 'error');
+    if (url.host === 'files.slack.com') {
+      calls.push({method: 'GET'});
+      return new Response('report');
+    }
+    assert.equal(req.method, 'POST');
+    assert.equal(url.origin, 'https://example-team.slack.com');
+    const {token, ...fields} = Object.fromEntries(await req.formData());
+    assert.equal(token, 'xoxc-fake');
+    const method = url.pathname.slice(5);
+    calls.push({method, fields});
+    switch (method) {
+      case 'users.list':
+        return fields.cursor ? page({members: [{id: 'U123', name: 'ada', real_name: 'Ada Lovelace'}]})
+          : page({members: []}, 'more-users');
+      case 'users.conversations':
+        return page({channels: [{id: 'D123', is_im: true, user: 'U123'}, {id: 'C123', name: 'ops'}]});
+      case 'conversations.history':
+        return fields.cursor ? page({messages: [older]}) : page({messages: [parent]}, 'older');
+      case 'conversations.replies':
+        assert.equal(fields.ts, parent.ts);
+        return fields.cursor ? page({messages: [reply]}) : page({messages: [parent]}, 'replies');
+      case 'search.messages':
+        return page({messages: {total: 1, matches: [{...parent, channel: {id: 'C123', name: 'ops'}}]}});
+      case 'files.info':
+        return page({file: {id: fields.file, name: 'report.txt', size: 6, mimetype: 'text/plain',
+          shares: {private: {[fields.file === 'F123' ? 'D123' : 'G999']: []}},
+          url_private_download: 'https://files.slack.com/files-pri/T-F/download/report.txt'}});
+      default: assert.fail(method);
+    }
   };
-  const {config, sessions} = await loadSlack(loadConfig, env);
-  const example = workspaceClient(SlackClient, config.workspaces[0], [], sessions);
-  const server = createServer({example}, config, {remote: true, cache: {example: newCache()}, log() {}});
+  const call = (name, args) => client.callTool({name, arguments: {workspace: 'example', ...args}});
+  async function read(name, args) {
+    const result = await call(name, args);
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    return JSON.parse(result.content[0].text);
+  }
+  assert.equal((await read('list_channels')).channels[0].name, '@Ada Lovelace');
+  assert.equal((await read('find_users', {query: 'Lovelace ADA'})).users[0].mention, '<@U123>');
+  const history = await read('read_channel', {channel: 'U123', limit: 28, latest: parent.ts, include_replies: true});
+  assert.equal(history.channel.id, 'D123');
+  assert.equal(history.next_cursor, 'older');
+  assert.equal(history.messages[0].replies.length, 1);
+  assert.equal(history.messages[0].replies[0].permalink,
+    'https://example-team.slack.com/archives/D123/p1720000001000001?thread_ts=1720000000.000001&cid=D123');
+  assert.deepEqual(calls.find(c => c.method === 'conversations.history').fields,
+    {channel: 'D123', inclusive: 'true', limit: '28', latest: parent.ts});
+  const thread = await read('read_thread', {channel: '@Ada Lovelace', ts: parent.ts});
+  assert.deepEqual(thread.messages.map(m => m.text), ['parent', 'reply']);
+  const exported = await read('export_channels', {channels: ['#ops', 'D123']});
+  assert.deepEqual(exported.channels[0].messages.map(m => m.text), ['older', 'parent']);
+  assert.equal(exported.channels[1].messages[0].files[0].id, 'F123');
+  assert.equal(exported.channels[1].truncated, false);
+  assert.equal((await read('export_channels', {channels: ['#ops'], max_messages: 1})).channels[0].truncated, true);
+  assert.equal((await read('search_messages', {query: 'in:ops'})).matches[0].author, 'Ada Lovelace');
+  const file = await call('download_file', {file_id: 'F123'});
+  assert.equal(file.content[1].resource.blob, Buffer.from('report').toString('base64'));
+  assert.ok((await call('download_file', {file_id: 'F999'})).isError);
+  assert.equal(calls.filter(c => c.method === 'GET').length, 1);
+  assert.equal(calls.filter(c => c.method === 'users.list').length, 2);
+  const count = calls.length;
+  assert.ok((await call('read_channel', {channel: 'C999'})).isError);
+  assert.ok((await call('read_channel', {channel: 'C123', method: 'chat.postMessage'})).isError);
+  assert.equal(calls.length, count);
+}
+
+async function check(drafts) {
   const log = [];
-  registerDraftTool(server, sessions, event => log.push(event), {...env, FEN_SLACK_USER_DRAFTS: drafts});
+  const server = userService(loadSessions(root), drafts)(event => log.push(event));
   const client = new Client({name: 'fen-test', version: '1'});
   const [left, right] = InMemoryTransport.createLinkedPair();
   try {
     await server.connect(left);
     await client.connect(right);
     const names = (await client.listTools()).tools.map(tool => tool.name);
-    assert.equal(names.includes('create_draft'), drafts === 'true');
-    assert.ok(!names.some(name => ['post_message', 'schedule_message', 'upload_file', 'send_message'].includes(name)));
-    const result = await client.callTool({name: 'list_channels', arguments: {workspace: 'example'}});
-    assert.ok(!result.isError, JSON.stringify(result.content));
-    assert.deepEqual(calls.slice(0, oauth ? 2 : 1), oauth
-      ? ['slack.com', 'example-team.slack.com'] : ['example-team.slack.com']);
-    if (drafts === 'true') await checkDrafts(client, log);
+    assert.deepEqual(names, drafts ? [...reads, 'create_draft'] : reads);
+    let requests = 0;
+    globalThis.fetch = async () => { requests++; throw new Error('Unexpected request'); };
+    const blocked = ['post_message', 'schedule_message', 'upload_file', 'send_message'];
+    if (!drafts) blocked.push('create_draft');
+    for (const name of blocked) {
+      const result = await client.callTool({name, arguments: {workspace: 'example', channel_id: 'D123', text: 'test'}});
+      assert.ok(result.isError, name);
+    }
+    assert.equal(requests, 0);
+    await checkReads(client);
+    if (drafts) await checkDrafts(client, log);
+    assert.doesNotMatch(JSON.stringify(log), /xox|First line|Ada Lovelace|in:ops/);
   } finally {
     await client.close();
     await server.close();
@@ -106,10 +162,9 @@ async function check(oauth, drafts) {
 }
 
 try {
-  await check(false);
-  await check(false, 'true');
-  await check(true, 'true');
-  console.log('Slack MCP session, OAuth fallback and draft checks passed.');
+  await check();
+  await check(true);
+  console.log('All Slack user MCP tools passed offline checks.');
 } finally {
   rmSync(root, {recursive: true, force: true});
 }
