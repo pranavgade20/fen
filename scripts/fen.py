@@ -49,6 +49,8 @@ SLACK_WRITE_TOOLS = ["post_message", "add_reaction", "add_reactions", "upload_fi
                      "create_channel", "set_channel_details", "invite_to_channel"]
 # Configured but never granted by default: slack_user reads Slack as the operator, DMs included.
 OPT_IN_MCPS = ("slack_user",)
+# slack_user keeps one user token per Slack workspace, in a file named after it.
+SLACK_WORKSPACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
 # Text settings; slack_mcp_source applies at the next fen build and fen up.
@@ -1462,7 +1464,7 @@ def enabled_mcps():
         names.append("missive")
     if (STATE / "services/slack/credentials/token").is_file() and CFG.get("slack_mcp_source"):
         names.append("slack")
-    if (STATE / "services/slack-user/credentials/token").is_file() and CFG.get("slack_mcp_source"):
+    if slack_workspaces() and CFG.get("slack_mcp_source"):
         names.append("slack_user")
     return names
 
@@ -2247,6 +2249,15 @@ def configure(name=None, value=None):
             print(f"{option} = {str(bool(CFG.get(option))).lower()}  # {OPTIONS[option]}")
 
 
+def slack_workspaces():
+    """The Slack workspaces slack_user has a token for."""
+    try:
+        return sorted(path.name for path in (STATE / "services/slack-user/credentials").iterdir()
+                      if SLACK_WORKSPACE.fullmatch(path.name) and path.is_file())
+    except OSError:
+        return []
+
+
 def up():
     install_firewall()
     services = ["gateway"]
@@ -2392,6 +2403,7 @@ def main(argv=None):
     sub.add_parser("ssh-key", help="Print Fen's SSH public key (created on first use) for hosts granted with -a ssh:NAME")
     p = sub.add_parser("secret")
     p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", "slack-user-token"])
+    p.add_argument("workspace", nargs="?", help="slack-user-token only: the Slack workspace's short name, e.g. lisa")
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
     if argv and (argv[0] == "preset" or argv[0] not in sub.choices and not argv[0].startswith("-")):
@@ -2514,6 +2526,11 @@ def main(argv=None):
     elif args.action == "ssh-key":
         print(ssh_key().with_suffix(".pub").read_text(), end="")
     elif args.action == "secret":
+        if (args.name == "slack-user-token") != bool(args.workspace):
+            raise ValueError("Only slack-user-token takes a workspace name" if args.workspace
+                             else "Name the workspace: fen secret slack-user-token NAME (for example lisa)")
+        if args.workspace and not SLACK_WORKSPACE.fullmatch(args.workspace):
+            raise ValueError("Workspace names use a-z, 0-9 and -, starting with a letter")
         if sys.stdin.isatty():
             raise ValueError("Pipe one token over stdin; do not put credentials on the command line")
         value = sys.stdin.read().strip()
@@ -2527,10 +2544,16 @@ def main(argv=None):
         if args.name == "slack-user-token":
             if not value.startswith("xoxp-"):
                 raise ValueError("slack-user-token takes a Slack user token (xoxp-)")
-            path = STATE / "services/slack-user/credentials/token"
+            path = STATE / "services/slack-user/credentials" / args.workspace
         atomic(path, value + "\n", uid=1000)
         if args.name == "slack-user-token":
-            print(f"Credential saved. Use {ADMIN}fen up, then grant it per run with -a mcp:slack_user.")
+            # The service reads its tokens at startup.
+            if CFG.get("slack_mcp_source"):
+                up()
+                compose("restart", "slack-user")
+            print(f"Saved the {args.workspace} token; slack_user reads {', '.join(slack_workspaces())}. "
+                  "Grant it per run with -a mcp:slack_user." + ("" if CFG.get("slack_mcp_source") else
+                                                                 f" Set slack_mcp_source, then run {ADMIN}fen build and {ADMIN}fen up."))
         else:
             print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":

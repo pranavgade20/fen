@@ -185,7 +185,8 @@ services:
       mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.7"}
     environment:
       <<: *proxy
-      SLACK_TOKEN_FILE: /credentials/token
+      # One token file per workspace, named after it (fen secret slack-user-token NAME).
+      SLACK_TOKEN_DIR: /credentials
       SLACK_TOKEN_TYPE: user
       SLACK_READ_CHANNELS: "*"
     volumes:

@@ -602,7 +602,7 @@ sudo fen import-google /secure/path/google
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
 sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
-sudo fen secret slack-user-token < /secure/path/slack-user-token   # xoxp- user token; see below
+sudo fen secret slack-user-token lisa < /secure/path/token   # xoxp- user token, one per workspace; see below
 sudo fen config slack_mcp_source /home/agent/projects/aisb-bots/slack-mcp
 sudo fen secret airtable-token < /secure/path/airtable-token
 sudo fen secret fireflies-token < /secure/path/fireflies-token
@@ -626,7 +626,9 @@ fen run -a mcp:slack_user claude
 fen patch -d mcp:slack_user RUN_ID
 ```
 
-Create a separate Slack app for the token, so it can be revoked without touching the bot: in slack-mcp, `user-app.manifest.json` defines one with only user read scopes (`channels`, `groups`, `im`, `mpim` history and read, `users:read`, `files:read`, `search:read`). Create the app from that manifest, choose **Install to Workspace**, copy the **User OAuth Token**, then pipe it into `fen secret slack-user-token` and run `sudo fen up`. It builds from the same `slack_mcp_source` as `slack`. Its traffic is attributed to `slack_user` in the audit log. Revoke the token in the app's settings to cut it off at Slack.
+Create a separate Slack app for the token, so it can be revoked without touching the bot: in slack-mcp, `user-app.manifest.json` defines one with only user read scopes (`channels`, `groups`, `im`, `mpim` history and read, `users:read`, `files:read`, `search:read`). Create the app from that manifest, choose **Install to Workspace**, copy the **User OAuth Token**, then pipe it into `fen secret slack-user-token NAME`, where NAME is a short name for the workspace (for example `pbpaste | fen secret slack-user-token lisa`). That saves `services/slack-user/credentials/NAME` and restarts the service. It builds from the same `slack_mcp_source` as `slack`. Its traffic is attributed to `slack_user` in the audit log. Revoke the token in the app's settings to cut it off at Slack.
+
+For several workspaces (separate accounts or emails included), create the app in each and save each token under its own name. One `mcp:slack_user` grant then covers all of them, and every tool takes a `workspace` argument. To remove a workspace, delete its file and restart the `slack-user` service.
 
 Native Codex/Claude inference URLs and subscription authorization pass through the inspecting proxy. Optional gateway routes `/openai/v1/*` and `/anthropic/v1/*` support API keys installed with `fen secret openai-key` or `fen secret anthropic-key`; they are not substituted for your normal CLI login.
 

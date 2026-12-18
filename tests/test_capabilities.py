@@ -382,7 +382,7 @@ module['main']()
             self.assertNotIn('slack_user', fen.enabled_mcps())
             with self.assertRaisesRegex(ValueError, 'Unknown capability|not configured'):
                 fen.select_capabilities([('add', 'mcp:slack_user')], [])
-            fen.atomic(Path(tmp) / 'services/slack-user/credentials/token', 'xoxp-person\n')
+            fen.atomic(Path(tmp) / 'services/slack-user/credentials/lisa', 'xoxp-person\n')
             self.assertIn('slack_user', fen.enabled_mcps())
             self.assertNotIn('mcp:slack_user', fen.select_capabilities([]))
             self.assertIn('mcp:slack_user', fen.select_capabilities([('add', 'mcp:slack_user')]))
@@ -396,6 +396,25 @@ module['main']()
                                                              'internal': True, 'secret': 'slack-user-mcp-key',
                                                              'confirm_tools': fen.SLACK_WRITE_TOOLS})
             self.assertIn('{ 172.30.90.3,172.30.90.4,172.30.90.6,172.30.90.7 }', fen.firewall_text())
+
+    def test_slack_user_tokens_are_saved_per_workspace_and_restart_the_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / 'settings.json'
+            settings.write_text(json.dumps({'state': tmp, 'prefix': '172.30.90', 'slack_mcp_source': tmp}))
+            # main() replaces CFG and STATE; patching restores them afterwards.
+            with patch.object(fen, 'SETTINGS', settings), patch.object(fen, 'CFG', {}), patch.object(fen, 'STATE', None), patch.object(os, 'chown'), \
+                    patch.object(fen, 'up') as up, patch.object(fen, 'compose') as compose, \
+                    patch('sys.stdin', io.StringIO('xoxp-person\n')), redirect_stdout(io.StringIO()) as out:
+                for argv, error in ((['slack-user-token'], 'Name the workspace'), (['slack-token', 'lisa'], 'Only slack-user-token'),
+                                    (['slack-user-token', 'LISA'], 'a-z')):
+                    with self.subTest(argv=argv), self.assertRaisesRegex(ValueError, error):
+                        fen.main(['secret', *argv])
+                fen.main(['secret', 'slack-user-token', 'lisa'])
+                self.assertEqual((Path(tmp) / 'services/slack-user/credentials/lisa').read_text(), 'xoxp-person\n')
+                self.assertEqual(fen.slack_workspaces(), ['lisa'])
+                up.assert_called_once()
+                compose.assert_called_once_with('restart', 'slack-user')
+                self.assertIn('slack_user reads lisa', out.getvalue())
 
     def test_old_runs_reject_patch_before_sending_commands(self):
         with patch.object(fen, 'active_run', return_value={'run_id': RUN}), \
