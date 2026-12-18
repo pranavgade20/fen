@@ -229,13 +229,20 @@ outcome.
 
 ### Browser secrets
 
-Browser (`playwright`, `playwright_N`) calls are confirmed by content rather than by tool name. `gateway.json` lists the
-variable names in `$FEN_STATE/browser-secrets/browser.env` as `browser_secrets` (names only; the values stay in the
-browser). A `tools/call` whose arguments mention one of those names, `browser-secrets` or `browser.env` (for example
-`browser_type` with text `CODERBYTE_PASSWORD`, or code that reads the file) needs a non-empty `reason` argument (the
-agent's bridge adds it to every browser tool), or it's refused with a tool error asking for one. With a reason, the
-approver is asked with `"permission_mode": "browser_secret"` and `tool_input` = `{"reason", "secrets_used", ...the
-arguments}`; the rest works as above, and the event also lists `secrets`. The gateway removes `reason` from every
-browser call before forwarding it. This catches the normal login path and accidental use; an agent that deliberately
-obfuscates the name in `browser_run_code_unsafe` code could still avoid it, since that tool runs arbitrary code in the
-browser container.
+`$FEN_STATE/secrets/browser.env` (dotenv, in the gateway's `/secrets`) holds passwords for browser logins. Browsers and agents
+can't read it. The gateway buffers every browser (`playwright`, `playwright_N`) `tools/call`, removes the optional
+`reason` argument (the agent's bridge adds it to every browser tool), and looks for secret **names** in the arguments:
+
+* Only `browser_type` (`text`) and `browser_fill_form` (a field's `value`) may use a secret. Any other tool that mentions
+  a name is refused with a tool error.
+* Without a non-empty `reason`, the call is refused with a tool error asking for one.
+* Otherwise the approver is asked with `"permission_mode": "browser_secret"` and `tool_input` =
+  `{"reason", "secrets_used", ...the arguments}`, which still hold the name, not the value. On allow, the gateway replaces
+  a `text` or field `value` that is exactly a secret's name with the value and forwards the call. On deny, no approver,
+  or a timeout, the browser never receives the call. The event is logged as `mcp_confirmation` with `secrets` (names).
+
+Browser responses are streamed through a filter that replaces each value (raw, JSON-escaped, JS single-quote-escaped and
+URL-encoded) with `<secret>NAME</secret>`, holding back a short tail so a value split across chunks is still caught;
+`accept-encoding` is dropped on browser requests so responses stay uncompressed. The threat model is accidental or
+prompt-injected disclosure outside an approved login: once a login is allowed the value is in the page, and code the agent
+runs there (`browser_evaluate`, `browser_run_code_unsafe`) could read or transform it until the page moves on.
