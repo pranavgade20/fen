@@ -126,6 +126,41 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_mcp_cannot_route(self):
         f=self.flow('/mcp/../../gmail');await self.g.requestheaders(f);self.assertEqual(f.response.status_code,403)
 
+    async def test_slack_user_only_allows_reads_and_opt_in_draft_creation(self):
+        ip = '172.30.80.7'
+        self.g.clients[ip] = {'name': 'slack_user', 'role': 'service', 'domains': ['slack.com']}
+
+        async def allowed(url, method='POST'):
+            flow = self.flow('/', 8080, ip)
+            flow.request = http.Request.make(method, url)
+            await self.g.requestheaders(flow)
+            return flow.response is None
+
+        draft = 'https://example.slack.com/api/drafts.create'
+        # A live patch by a pre-upgrade controller restores this older registry shape.
+        for method in ('users.list', 'users.conversations', 'conversations.history', 'conversations.replies', 'search.messages'):
+            self.assertTrue(await allowed('https://slack.com/api/' + method), method)
+        self.assertFalse(await allowed(draft))
+        self.assertFalse(await allowed('https://slack.com/api/chat.postMessage'))
+        self.g.clients[ip]['reads'] = ['conversations.history', 'chat.postMessage']
+        self.assertFalse(await allowed('https://slack.com/api/users.list'))
+        for enabled in (True, False):
+            self.g.clients[ip]['drafts'] = enabled
+            self.assertEqual(await allowed(draft), enabled)
+            self.assertFalse(await allowed(draft, 'GET'))
+            self.assertFalse(await allowed(draft + '?send=true'))
+            for url in ['https://hooks.slack.com/services/test', 'https://slack.com/api/chat.postMessage',
+                        'https://example.slack.com/api/chat.scheduleMessage', 'https://example.slack.com/api/drafts.send',
+                        'https://slack.com/api/files.completeUploadExternal', 'https://slack.com/api/unknown',
+                        'https://slack.com/api/conversations.history/../chat.postMessage',
+                        'http://slack.com/api/conversations.history', 'https://files.slack.com/upload/v1/test']:
+                for method in ('GET', 'POST'):
+                    self.assertFalse(await allowed(url, method), (method, url))
+            self.assertTrue(await allowed('https://slack.com/api/conversations.history?channel=C1', 'GET'))
+            self.assertTrue(await allowed('https://example.slack.com/api/conversations.history'))
+            self.assertTrue(await allowed('https://files.slack.com/files-pri/T-F/download/example', 'GET'))
+            self.assertFalse(await allowed('https://files.slack.com/files-pri/T-F/download/example'))
+
     async def test_custom_mcp_routes_per_run_and_keeps_headers_out_of_audit(self):
         client = self.g.clients['172.30.80.20']
         client['mcps'].append('custom-tools')

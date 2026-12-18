@@ -5,13 +5,15 @@ import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/st
 import {loadConfig} from './dist/src/config.js';
 import {SlackClient, WRITE_METHODS} from './dist/src/client.js';
 import {createServer, newCache} from './dist/src/server.js';
+import {loadSlack, workspaceClient} from './slack-session.mjs';
+import {registerDraftTool} from './slack-drafts.mjs';
 
-const config = await loadConfig();
+const {config, sessions} = await loadSlack(loadConfig);
 const writes = [...(config.enablePost ? WRITE_METHODS.post : []), ...(config.enableReact ? WRITE_METHODS.react : []),
   ...(config.enableUpload ? WRITE_METHODS.upload : []), ...(config.enableChannels ? WRITE_METHODS.channels ?? [] : [])];
 // User mode with several workspaces (SLACK_TOKEN_DIR): a client and cache per workspace.
 const client = config.workspaces
-  ? Object.fromEntries(config.workspaces.map(w => [w.name, new SlackClient(w.token, {writes})]))
+  ? Object.fromEntries(config.workspaces.map(w => [w.name, workspaceClient(SlackClient, w, writes, sessions)]))
   : new SlackClient(config.token, {writes});
 const cache = config.workspaces ? Object.fromEntries(config.workspaces.map(w => [w.name, newCache()])) : newCache();
 const log = event => console.error(JSON.stringify({time:new Date().toISOString(), event:'slack_read', ...event}));
@@ -35,6 +37,7 @@ https.createServer({cert:readFileSync('/tls/server.crt'),key:readFileSync('/tls/
     if(!body || typeof body!=='object' || Array.isArray(body)) return reply(res,400);
     // remote: true hides dest_dir and path, so agents cannot make this service touch its own files.
     server=createServer(client,config,{log,cache,remote:true});
+    registerDraftTool(server, sessions, log);
     const transport=new StreamableHTTPServerTransport({sessionIdGenerator:undefined,enableJsonResponse:true});
     res.once('close',()=>void server.close().catch(()=>{}));
     await server.connect(transport);

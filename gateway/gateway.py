@@ -24,6 +24,7 @@ from mitmproxy import http
 
 SENSITIVE = re.compile(r"authorization|cookie|token|secret|password|key|credential|signature", re.I)
 PROVIDERS = {"api.openai.com", "api.anthropic.com"}
+SLACK_USER_READS = frozenset(json.loads((Path(__file__).resolve().parents[1] / 'images/slack-reads.json').read_text()))
 LLM = runpy.run_path(str(Path(__file__).with_name('llm.py')))
 SSH_PORT = 8082
 SSH_CONNECT = re.compile(rb"CONNECT ([A-Za-z0-9.-]{1,253}):(\d{1,5}) HTTP/1\.[01]")
@@ -79,6 +80,27 @@ def redact_headers(headers):
     return [[k, "[REDACTED]" if SENSITIVE.search(k) else
              redact_url(v) if k.lower() in {"location", "referer", "content-location"} else v]
             for k, v in headers.items(multi=True)]
+
+
+def slack_user_allowed(client, req):
+    """Restrict the whole user service, including requests outside SlackClient."""
+    if req.scheme != "https" or req.port != 443 or "upgrade" in req.headers:
+        return False
+    host = req.host.lower()
+    path = req.path.partition("?")[0]
+    if host == "files.slack.com":
+        return (req.method == "GET" and path.startswith("/files-pri/")
+                and ".." not in path and "%2e" not in path.lower())
+    if host != "slack.com" and not re.fullmatch(r"[a-z0-9-]+\.slack\.com", host):
+        return False
+    if path == "/api/drafts.create":
+        return (client.get("drafts") is True and host != "slack.com"
+                and req.method == "POST" and req.path == path)
+    # Live patches from pre-upgrade controllers rewrite the registry without
+    # "reads". A supplied list can narrow the image's read policy, never expand it.
+    method = path.removeprefix("/api/")
+    return (req.method in ("GET", "POST") and path.startswith("/api/")
+            and method in SLACK_USER_READS and method in client.get("reads", SLACK_USER_READS))
 
 
 class Gateway:
@@ -438,6 +460,9 @@ class Gateway:
                 host = req.host.lower().rstrip(".")
                 if not any(host == d or host.endswith("." + d) for d in client["domains"]):
                     self.deny(flow, "Service destination is not allowed")
+                    return
+                if client["name"] == "slack_user" and not slack_user_allowed(client, req):
+                    self.deny(flow, "Slack user API method is not allowed")
                     return
         req.headers.pop("proxy-authorization", None)
         req.headers.pop("x-agent-key", None)

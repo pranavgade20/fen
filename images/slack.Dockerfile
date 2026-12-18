@@ -9,5 +9,6 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 COPY --from=build /app /app
 COPY slack-host-network.mjs /app/host-network.mjs
+COPY slack-session.mjs slack-drafts.mjs slack-reads.json /app/
 USER node
 CMD ["node", "host-network.mjs"]

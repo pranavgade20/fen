@@ -1,0 +1,6 @@
+[
+  "auth.test", "team.info", "users.conversations", "users.info", "users.list",
+  "conversations.history", "conversations.replies", "conversations.list",
+  "conversations.info", "conversations.members", "search.messages", "files.info",
+  "chat.getPermalink", "reactions.get", "pins.list", "users.lookupByEmail"
+]

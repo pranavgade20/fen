@@ -1,4 +1,5 @@
 FROM mitmproxy/mitmproxy:12.2.3
+COPY --from=slack_policy slack-reads.json /images/slack-reads.json
 COPY gateway.py llm.py /app/
 COPY health.py /app/health.py
 USER 1000:1000

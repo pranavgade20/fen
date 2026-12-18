@@ -391,11 +391,35 @@ module['main']()
             self.assertIn('slack-user', compose.call_args.args)
             fen.render_registry()
             gateway = json.loads((Path(tmp) / 'config/gateway.json').read_text())
-            self.assertEqual(gateway['clients']['172.30.90.7'], {'name': 'slack_user', 'role': 'service', 'domains': ['slack.com']})
+            self.assertEqual(gateway['clients']['172.30.90.7'], {'name': 'slack_user', 'role': 'service',
+                             'domains': ['slack.com'], 'reads': fen.SLACK_USER_READS, 'drafts': False})
             self.assertEqual(gateway['mcps']['slack_user'], {'host': '172.30.90.7', 'port': 8443, 'scheme': 'https', 'path': '/mcp',
                                                              'internal': True, 'secret': 'slack-user-mcp-key',
                                                              'confirm_tools': fen.SLACK_WRITE_TOOLS})
             self.assertIn('{ 172.30.90.3,172.30.90.4,172.30.90.6,172.30.90.7 }', fen.firewall_text())
+
+    def test_slack_user_drafts_flag_controls_compose_and_gateway_without_enabling_sends(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
+                patch.object(fen, 'ROOT', Path(tmp)), patch.object(fen, 'SETTINGS', Path(tmp) / 'host.json'), \
+                patch.object(fen, 'CFG', {'prefix': '172.30.90', 'egress_prefix': '172.30.91', 'home': tmp,
+                                          'blocked_networks': [], 'slack_mcp_source': tmp}), \
+                patch.object(os, 'chown'), redirect_stdout(io.StringIO()):
+            fen.atomic(fen.SETTINGS, fen.CFG)
+            with self.assertRaisesRegex(ValueError, 'true or false'):
+                fen.configure('slack_user_drafts', 'yes')
+            for value in (None, 'true', 'false'):
+                if value is None:
+                    fen.write_env()
+                    fen.render_registry()
+                else:
+                    fen.configure('slack_user_drafts', value)
+                self.assertIn(f"FEN_SLACK_USER_DRAFTS={value or 'false'}\n", (Path(tmp) / '.env').read_text())
+                clients = json.loads((Path(tmp) / 'config/gateway.json').read_text())['clients']
+                user = clients['172.30.90.7']
+                self.assertEqual(user['drafts'], value == 'true')
+                self.assertIn('conversations.history', user['reads'])
+                self.assertTrue(set(user['reads']).isdisjoint({'chat.postMessage', 'chat.scheduleMessage', 'drafts.create'}))
+                self.assertNotIn('drafts', clients['172.30.90.6'])
 
     def test_slack_user_tokens_are_saved_per_workspace_and_restart_the_service(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,6 +427,7 @@ module['main']()
             settings.write_text(json.dumps({'state': tmp, 'prefix': '172.30.90', 'slack_mcp_source': tmp}))
             # main() replaces CFG and STATE; patching restores them afterwards.
             with patch.object(fen, 'SETTINGS', settings), patch.object(fen, 'CFG', {}), patch.object(fen, 'STATE', None), patch.object(os, 'chown'), \
+                    patch.object(os, 'geteuid', return_value=1000 if fen.MACOS else 0), patch.object(os, 'umask'), \
                     patch.object(fen, 'up') as up, patch.object(fen, 'compose') as compose, \
                     patch('sys.stdin', io.StringIO('xoxp-person\n')), redirect_stdout(io.StringIO()) as out:
                 for argv, error in ((['slack-user-token'], 'Name the workspace'), (['slack-token', 'lisa'], 'Only slack-user-token'),
@@ -415,6 +440,45 @@ module['main']()
                 up.assert_called_once()
                 compose.assert_called_once_with('restart', 'slack-user')
                 self.assertIn('slack_user reads lisa', out.getvalue())
+
+    def test_slack_user_sessions_are_private_optional_and_independent_of_oauth(self):
+        session = {'subdomain': 'example-team', 'token': 'xoxc-test', 'cookie': 'xoxd-test%2B%3D'}
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / 'settings.json'
+            settings.write_text(json.dumps({'state': tmp, 'slack_mcp_source': tmp}))
+            folder = Path(tmp) / 'services/slack-user'
+            with patch.object(fen, 'SETTINGS', settings), patch.object(fen, 'CFG', {}), patch.object(fen, 'STATE', None), \
+                    patch.object(os, 'geteuid', return_value=1000 if fen.MACOS else 0), patch.object(os, 'umask'), patch.object(os, 'chown'), \
+                    patch.object(fen, 'up'), patch.object(fen, 'compose') as compose, redirect_stdout(io.StringIO()) as out:
+                def save(name, data):
+                    with patch('sys.stdin', io.StringIO(json.dumps(data, indent=2))):
+                        fen.main(['secret', 'slack-user-session', name])
+
+                with self.assertRaisesRegex(ValueError, 'Name the workspace'):
+                    fen.main(['secret', 'slack-user-session'])
+                with self.assertRaisesRegex(ValueError, 'Workspace names'):
+                    save('../lisa', session)
+                save('lisa', session)
+                path = folder / 'sessions/lisa'
+                self.assertEqual(json.loads(path.read_text()), session)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertIn('slack_user', fen.enabled_mcps())
+                self.assertNotIn('mcp:slack_user', fen.select_capabilities([]))
+                compose.assert_called_once_with('restart', 'slack-user')
+                for invalid in [dict(subdomain='slack.com/path'), dict(token='xoxp-test'), dict(token=None),
+                                dict(cookie='xoxd-test; other=value'), dict(cookie='xoxd-test\nextra'), dict(extra='b')]:
+                    with self.assertRaisesRegex(ValueError, 'expects JSON') as ctx:
+                        save('lisa', session | invalid)
+                    self.assertNotIn('xoxc-test', str(ctx.exception))
+                self.assertEqual(json.loads(path.read_text()), session)
+                compose.assert_called_once()
+                fen.atomic(folder / 'credentials/lisa', 'xoxp-original\n')
+                fen.atomic(folder / 'credentials/other', 'xoxp-other\n')
+                save('lisa', session | {'token': 'xoxc-new'})
+                self.assertEqual(json.loads(path.read_text())['token'], 'xoxc-new')
+                self.assertEqual((folder / 'credentials/lisa').read_text(), 'xoxp-original\n')
+                self.assertEqual(fen.slack_workspaces(), ['lisa', 'other'])
+                self.assertNotIn('xox', out.getvalue())
 
     def test_old_runs_reject_patch_before_sending_commands(self):
         with patch.object(fen, 'active_run', return_value={'run_id': RUN}), \

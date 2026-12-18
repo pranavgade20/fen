@@ -44,15 +44,18 @@ CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
 MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive", "slack", "slack_user")
-# Every slack-mcp write tool, enabled or not, so turning a flag on in compose.yaml can't skip approval.
+# Every bot write tool, enabled or not, so turning a flag on in compose.yaml can't skip approval.
 SLACK_WRITE_TOOLS = ["post_message", "add_reaction", "add_reactions", "upload_file",
                      "create_channel", "set_channel_details", "invite_to_channel"]
 # Configured but never granted by default: slack_user reads Slack as the operator, DMs included.
 OPT_IN_MCPS = ("slack_user",)
-# slack_user keeps one user token per Slack workspace, in a file named after it.
+# OAuth tokens and optional web sessions share the same workspace names.
 SLACK_WORKSPACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+SLACK_USER_SECRETS = {"slack-user-token": "credentials", "slack-user-session": "sessions"}
+SLACK_USER_READS = json.loads((ROOT / "images/slack-reads.json").read_text())
 # Host settings changeable with fen config; they apply to runs started afterwards.
-OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each"}
+OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each",
+           "slack_user_drafts": "Allow slack_user to create unsent drafts in workspaces with a web session"}
 # Text settings; slack_mcp_source applies at the next fen build and fen up.
 TEXT_OPTIONS = {"slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from",
                 "ssh_networks": "Private IPv4 ranges SSH grants may reach, comma-separated (100.64.0.0/10 for Tailscale)"}
@@ -1476,7 +1479,8 @@ def render_registry():
                        "domains": ["googleapis.com", "accounts.google.com"]},
         prefix + ".4": {"name": "missive", "role": "service", "domains": ["public.missiveapp.com"]},
         prefix + ".6": {"name": "slack", "role": "service", "domains": ["slack.com"]},
-        prefix + ".7": {"name": "slack_user", "role": "service", "domains": ["slack.com"]},
+        prefix + ".7": {"name": "slack_user", "role": "service", "domains": ["slack.com"],
+                       "reads": SLACK_USER_READS, "drafts": CFG.get("slack_user_drafts") is True},
     }
     shared = False
     for record in load(STATE / "registry.json", {}).values():
@@ -1521,7 +1525,7 @@ def render_registry():
                         "internal": True, "secret": "missive-mcp-key"},
             "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
                       "internal": True, "secret": "slack-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
-            # slack-mcp refuses writes in user mode; approval is the backstop.
+            # The gateway also restricts the user service's outbound Slack methods.
             "slack_user": {"host": prefix + ".7", "port": 8443, "scheme": "https", "path": "/mcp",
                            "internal": True, "secret": "slack-user-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
             "airtable": {"host": "mcp.airtable.com", "port": 443, "scheme": "https",
@@ -1683,7 +1687,8 @@ def write_env():
     # The slack service builds from source outside Fen, so it only exists once slack_mcp_source is set.
     slack = f"FEN_SLACK_MCP={CFG['slack_mcp_source']}\n" if CFG.get("slack_mcp_source") else ""
     atomic(ROOT / ".env", f"FEN_STATE={STATE}\nFEN_PREFIX={CFG['prefix']}\n"
-           f"FEN_EGRESS_PREFIX={CFG['egress_prefix']}\nFEN_HOME={CFG['home']}\n" + slack)
+           f"FEN_EGRESS_PREFIX={CFG['egress_prefix']}\nFEN_HOME={CFG['home']}\n"
+           f"FEN_SLACK_USER_DRAFTS={str(CFG.get('slack_user_drafts') is True).lower()}\n" + slack)
 
 
 def init(args):
@@ -1729,7 +1734,8 @@ def init(args):
     private_dir("services/gmail/google", 1000)
     private_dir("services/missive/credentials", 1000)
     private_dir("services/slack/credentials", 1000)
-    private_dir("services/slack-user/credentials", 1000)
+    for folder in SLACK_USER_SECRETS.values():
+        private_dir("services/slack-user/" + folder, 1000)
     if not (STATE / "control/policy.json").exists():
         atomic(STATE / "control/policy.json", {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}, 0o644)
     for service in ("gmail", "missive", "slack", "slack-user"):
@@ -2230,14 +2236,14 @@ def configure(name=None, value=None):
             settings[name] = value if name in TEXT_OPTIONS else value == "true"
             atomic(SETTINGS, settings)
             CFG.update(settings)
-            if name == "slack_mcp_source":
+            if name in ("slack_mcp_source", "slack_user_drafts"):
                 write_env()
-            if name == "ssh_networks":
+            if name in ("ssh_networks", "slack_user_drafts"):
                 render_registry()
         if name == "ssh_networks":
             install_firewall()
             print(f"ssh_networks = {value or '(none)'}. Applied to the gateway and firewall now.")
-        elif name in TEXT_OPTIONS:
+        elif name in TEXT_OPTIONS or name == "slack_user_drafts":
             print(f"{name} = {value}. Run {ADMIN}fen up to apply it.")
         else:
             print(f"{name} = {value}. New runs use it; running ones keep their setting.")
@@ -2250,12 +2256,30 @@ def configure(name=None, value=None):
 
 
 def slack_workspaces():
-    """The Slack workspaces slack_user has a token for."""
+    """Workspaces with OAuth, a direct session, or both."""
+    names = set()
+    for folder in SLACK_USER_SECRETS.values():
+        try:
+            names.update(path.name for path in (STATE / "services/slack-user" / folder).iterdir()
+                         if SLACK_WORKSPACE.fullmatch(path.name) and path.is_file())
+        except OSError:
+            pass
+    return sorted(names)
+
+
+def slack_session(value):
+    error = "slack-user-session expects JSON with subdomain, token (xoxc-) and cookie (xoxd- value only)"
     try:
-        return sorted(path.name for path in (STATE / "services/slack-user/credentials").iterdir()
-                      if SLACK_WORKSPACE.fullmatch(path.name) and path.is_file())
-    except OSError:
-        return []
+        data = json.loads(value)
+    except ValueError:
+        raise ValueError(error) from None
+    if (not isinstance(data, dict) or set(data) != {"subdomain", "token", "cookie"}
+            or not all(isinstance(v, str) for v in data.values())
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", data["subdomain"])
+            or not re.fullmatch(r"xoxc-[A-Za-z0-9_-]+", data["token"])
+            or not re.fullmatch(r"xoxd-(?:[A-Za-z0-9+/=_-]|%[0-9a-fA-F]{2})+", data["cookie"])):
+        raise ValueError(error)
+    return data
 
 
 def up():
@@ -2402,8 +2426,8 @@ def main(argv=None):
         p.add_argument("--run")
     sub.add_parser("ssh-key", help="Print Fen's SSH public key (created on first use) for hosts granted with -a ssh:NAME")
     p = sub.add_parser("secret")
-    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", "slack-user-token"])
-    p.add_argument("workspace", nargs="?", help="slack-user-token only: the Slack workspace's short name, e.g. lisa")
+    p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", *SLACK_USER_SECRETS])
+    p.add_argument("workspace", nargs="?", help="Slack user token or session only: the workspace's short name, e.g. lisa")
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
     if argv and (argv[0] == "preset" or argv[0] not in sub.choices and not argv[0].startswith("-")):
@@ -2526,32 +2550,37 @@ def main(argv=None):
     elif args.action == "ssh-key":
         print(ssh_key().with_suffix(".pub").read_text(), end="")
     elif args.action == "secret":
-        if (args.name == "slack-user-token") != bool(args.workspace):
-            raise ValueError("Only slack-user-token takes a workspace name" if args.workspace
-                             else "Name the workspace: fen secret slack-user-token NAME (for example lisa)")
+        if (args.name in SLACK_USER_SECRETS) != bool(args.workspace):
+            raise ValueError("Only slack-user-token and slack-user-session take a workspace name" if args.workspace
+                             else f"Name the workspace: fen secret {args.name} NAME (for example lisa)")
         if args.workspace and not SLACK_WORKSPACE.fullmatch(args.workspace):
             raise ValueError("Workspace names use a-z, 0-9 and -, starting with a letter")
         if sys.stdin.isatty():
-            raise ValueError("Pipe one token over stdin; do not put credentials on the command line")
+            raise ValueError("Pipe the credential over stdin; do not put credentials on the command line")
         value = sys.stdin.read().strip()
-        if not value or "\n" in value:
+        if args.name == "slack-user-session":
+            value = slack_session(value)
+        elif not value or "\n" in value:
             raise ValueError("Expected one nonempty token")
+        else:
+            value += "\n"
         path = STATE / "secrets" / args.name
         if args.name == "missive-token":
             path = STATE / "services/missive/credentials/token"
         if args.name == "slack-token":
             path = STATE / "services/slack/credentials/token"
-        if args.name == "slack-user-token":
-            if not value.startswith("xoxp-"):
+        if args.workspace:
+            if args.name == "slack-user-token" and not value.startswith("xoxp-"):
                 raise ValueError("slack-user-token takes a Slack user token (xoxp-)")
-            path = STATE / "services/slack-user/credentials" / args.workspace
-        atomic(path, value + "\n", uid=1000)
-        if args.name == "slack-user-token":
-            # The service reads its tokens at startup.
+            path = STATE / "services/slack-user" / SLACK_USER_SECRETS[args.name] / args.workspace
+        atomic(path, value, uid=1000)
+        if args.workspace:
+            # The service reads its credentials at startup.
             if CFG.get("slack_mcp_source"):
                 up()
                 compose("restart", "slack-user")
-            print(f"Saved the {args.workspace} token; slack_user reads {', '.join(slack_workspaces())}. "
+            kind = args.name.removeprefix("slack-user-")
+            print(f"Saved the {args.workspace} {kind}. slack_user reads {', '.join(slack_workspaces())}. "
                   "Grant it per run with -a mcp:slack_user." + ("" if CFG.get("slack_mcp_source") else
                                                                  f" Set slack_mcp_source, then run {ADMIN}fen build and {ADMIN}fen up."))
         else:

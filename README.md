@@ -589,7 +589,7 @@ The following integrations are included:
 | `gmail` | Separate HTTPS container; Gmail, Calendar, Docs, Sheets, Forms and Drive |
 | `missive` | Separate HTTPS container; Missive token stays there |
 | `slack` | Separate HTTPS container; Slack bot token stays there. Reads every channel the bot has been invited to; channel writes only after approval |
-| `slack_user` | Separate HTTPS container; your Slack user token stays there. Reads as you, including DMs and search. Never granted by default |
+| `slack_user` | Reads as you, including DMs and search. Optional unsent drafts. Cannot send. Requires an explicit grant |
 | `airtable` | Remote MCP; token injected by gateway |
 | `fireflies` | Remote MCP; token injected by gateway |
 
@@ -609,26 +609,59 @@ sudo fen secret fireflies-token < /secure/path/fireflies-token
 sudo fen up
 ```
 
-New runs receive the enabled MCPs automatically. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive slack slack-user` after changing credentials in already-running services.
+New runs receive the enabled MCPs automatically except for `slack_user`, which requires an explicit grant. Restart existing runs to pick up newly enabled integrations. Services load credentials at startup; use `sudo docker compose --project-directory /opt/fen restart gmail missive slack slack-user` after changing credentials in already-running services.
 
 For initial Google authorization, follow the trusted local stdio setup in [the gsuite-mcp README](https://github.com/pranavgade20/gsuite-mcp#readme), then import the resulting token file. Google OAuth remains an interactive account authorization step. OAuth access tokens for remote MCPs may expire; refresh them with their issuer and replace them using `fen secret`. Fen does not currently implement an OAuth refresh manager for Airtable or Fireflies.
 
-Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and responses; create, edit and publish forms; no sharing) and Drive filing (create folder, upload, save Gmail attachment, rename/move own files; `drive.file` scope, no permanent delete or sharing) are enabled. `drive_trash_file` and `drive_trash_files` (own files, restorable for 30 days) are enabled only behind the gateway's confirmation: see [MCP tool confirmation](docs/events-and-control.md#mcp-tool-confirmation). Drive files move as local files: `drive_download_file` results are saved by the MCP bridge (use `save_to`), and `drive_upload_file` takes `read_from: {"content_base64": "/workspace/file.pdf"}`, which the bridge base64-encodes. Email sending and Calendar writes are disabled. Missive drafts and adding shared labels (`add_conversation_labels`, add-only) are enabled and sending is disabled. Slack can create channels, set their purpose and topic, and add existing workspace members to channels (`SLACK_ENABLE_CHANNELS`); posting, reactions and uploads are off. Every Slack write tool is in the gateway's `confirm_tools`, so each call waits for the run's approver (Slack Allow/Deny). It reads the public and private channels the bot has been invited to (not DMs), so `/invite` and removing the bot control access. These flags are in `compose.yaml`. The slack service is built from `slack_mcp_source`, which must be a checkout agents cannot write to (never a run workspace), since that code holds the token; after pulling new slack-mcp code, run `sudo fen build && sudo fen up`. Remote Google setup and arbitrary server-file download tools are disabled to protect the service's credentials.
+Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and responses; create, edit and publish forms; no sharing) and Drive filing (create folder, upload, save Gmail attachment, rename/move own files; `drive.file` scope, no permanent delete or sharing) are enabled. `drive_trash_file` and `drive_trash_files` (own files, restorable for 30 days) are enabled only behind the gateway's confirmation: see [MCP tool confirmation](docs/events-and-control.md#mcp-tool-confirmation). Drive files move as local files: `drive_download_file` results are saved by the MCP bridge (use `save_to`), and `drive_upload_file` takes `read_from: {"content_base64": "/workspace/file.pdf"}`, which the bridge base64-encodes. Email sending and Calendar writes are disabled. Missive drafts and adding shared labels (`add_conversation_labels`, add-only) are enabled and sending is disabled. The separate `slack` bot can post messages, upload files, create channels, set channel details and invite existing members. Its write tools are in the gateway's `confirm_tools`, so each call waits for the run's approver (Slack Allow/Deny). Reactions are off. It reads the public and private channels the bot has been invited to (not DMs), so `/invite` and removing the bot control access. These flags are in `compose.yaml`. The slack service is built from `slack_mcp_source`, which must be a checkout agents cannot write to (never a run workspace), since that code holds the token; after pulling new slack-mcp code, run `sudo fen build && sudo fen up`. Remote Google setup and arbitrary server-file download tools are disabled to protect the service's credentials.
 
 ### Reading Slack as you
 
-`slack_user` runs the same slack-mcp in user mode with your own user token (`xoxp-`), so an agent sees Slack the way you do: every channel, DM and group DM you are in, plus Slack search (which also covers public channels you have not joined). It is read-only: slack-mcp refuses to start in user mode with any write enabled. DMs appear as `@Person` in `list_channels`.
+`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. The service runs the same `slack_mcp_source` as the bot, with its own credentials, cache per workspace and audit identity. It is read-only by default. The gateway blocks sending, scheduling and uploading through `slack_user` even when drafts are enabled.
 
-Because this exposes your private messages, it is never part of the default set, even once configured. Grant it to one run at a time and drop it when done:
+Grant it explicitly to one run at a time. One grant covers all configured workspaces. Use each tool's `workspace` argument to select one.
 
 ```sh
 fen run -a mcp:slack_user claude
 fen patch -d mcp:slack_user RUN_ID
 ```
 
-Create a separate Slack app for the token, so it can be revoked without touching the bot: in slack-mcp, `user-app.manifest.json` defines one with only user read scopes (`channels`, `groups`, `im`, `mpim` history and read, `users:read`, `files:read`, `search:read`). Create the app from that manifest, choose **Install to Workspace**, copy the **User OAuth Token**, then pipe it into `fen secret slack-user-token NAME`, where NAME is a short name for the workspace (for example `pbpaste | fen secret slack-user-token lisa`). That saves `services/slack-user/credentials/NAME` and restarts the service. It builds from the same `slack_mcp_source` as `slack`. Its traffic is attributed to `slack_user` in the audit log. Revoke the token in the app's settings to cut it off at Slack.
+**User OAuth.** For each workspace, create a separate Slack app from `user-app.manifest.json` in slack-mcp. It requests only user read scopes. Choose **Install to Workspace**, copy the **User OAuth Token** (`xoxp-`), then pipe it into `fen secret slack-user-token NAME`. For example, `pbpaste | fen secret slack-user-token lisa` saves it under `services/slack-user/credentials/lisa` and restarts the service.
 
-For several workspaces (separate accounts or emails included), create the app in each and save each token under its own name. One `mcp:slack_user` grant then covers all of them, and every tool takes a `workspace` argument. To remove a workspace, delete its file and restart the `slack-user` service.
+**Optional direct Slack reads.** Save a web session under the same short name to enable fallback, or use a session alone for a workspace without an OAuth app. Keep the input file private and outside the checkout. Supply the workspace subdomain, the web token, and just the value of the `d` cookie with its existing percent encoding. The following values are placeholders.
+
+```json
+{
+  "subdomain": "example-team",
+  "token": "xoxc-placeholder",
+  "cookie": "xoxd-placeholder"
+}
+```
+
+```sh
+sudo fen secret slack-user-session lisa < /secure/path/slack-session.json
+```
+
+Fen stores this file under `services/slack-user/sessions/lisa` with mode 0600 and restarts `slack-user`. Use credentials for the same account and workspace under each name. A web session can have broader privileges than a read-only app. Fen restricts the session to the [allowed read methods](images/slack-reads.json) and optional draft creation. File downloads require OAuth. The external `SlackClient` must support the `fetch` option.
+
+With both credentials installed, Fen tries OAuth first and retries a supported read once via the workspace API on network failures, HTTP 5xx or transient Slack errors. Access denials, invalid credentials, rate limits and invalid requests pass through. With only a session, supported reads go straight to the workspace API.
+
+Run the same secret command again to replace expired credentials. To remove a workspace, delete both of its credential files if present and restart `slack-user`. OAuth tokens and browser sessions have separate lifetimes. Revoke the app token and sign out of the corresponding Slack session to invalidate both at Slack.
+
+#### Optional Slack drafts
+
+Enable draft creation for workspaces with a web session on the Fen host.
+
+```sh
+sudo fen config slack_user_drafts true
+sudo fen up
+```
+
+This exposes `create_draft` to runs with `mcp:slack_user`. Supply `workspace`, an existing channel or DM ID in `channel_id`, plain `text`, and optionally the parent message's `thread_ts`. The draft stays in Slack for you to review, edit and send manually. Fen never retries a draft request. If Slack returns no draft ID, check **Drafts & sent** before trying again. The web client's `drafts.create` method is undocumented and may change.
+
+To turn drafting off, run `sudo fen config slack_user_drafts false` and `sudo fen up`. The setting applies to all workspaces with a session. OAuth-only workspaces stay read-only.
+
+The bot is a separate grant. To exclude its approval-gated sending tools from a run, use `fen run -d mcp:slack -a mcp:slack_user codex` when the bot is configured.
 
 Native Codex/Claude inference URLs and subscription authorization pass through the inspecting proxy. Optional gateway routes `/openai/v1/*` and `/anthropic/v1/*` support API keys installed with `fen secret openai-key` or `fen secret anthropic-key`; they are not substituted for your normal CLI login.
 
@@ -670,6 +703,11 @@ from the installed runtime so editing source does not change active services.
 python3 -m unittest discover -s tests -p test_controller.py -v
 python3 -m unittest discover -s tests -p test_sessions.py -v
 python3 -m unittest discover -s tests -p test_install.py -v
+python3 -m unittest discover -s tests -p test_capabilities.py -k slack -v
+node --test tests/slack-session.test.mjs
+
+# After building the optional Slack image, exercise its slack-mcp checkout offline.
+sudo docker run --rm -i --network none fen-slack:local node --input-type=module < tests/slack-image.mjs
 
 # On an initialized Docker host:
 sudo docker run --rm --network none --entrypoint python \
