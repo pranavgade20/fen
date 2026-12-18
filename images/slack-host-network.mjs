@@ -9,8 +9,11 @@ import {createServer, newCache} from './dist/src/server.js';
 const config = await loadConfig();
 const writes = [...(config.enablePost ? WRITE_METHODS.post : []), ...(config.enableReact ? WRITE_METHODS.react : []),
   ...(config.enableUpload ? WRITE_METHODS.upload : []), ...(config.enableChannels ? WRITE_METHODS.channels ?? [] : [])];
-const client = new SlackClient(config.token, {writes});
-const cache = newCache();
+// User mode with several workspaces (SLACK_TOKEN_DIR): a client and cache per workspace.
+const client = config.workspaces
+  ? Object.fromEntries(config.workspaces.map(w => [w.name, new SlackClient(w.token, {writes})]))
+  : new SlackClient(config.token, {writes});
+const cache = config.workspaces ? Object.fromEntries(config.workspaces.map(w => [w.name, newCache()])) : newCache();
 const log = event => console.error(JSON.stringify({time:new Date().toISOString(), event:'slack_read', ...event}));
 const digest = value => createHash('sha256').update(value).digest();
 const expected = digest('Bearer ' + readFileSync('/auth/mcp-key','utf8').trim());
