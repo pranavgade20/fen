@@ -1649,6 +1649,8 @@ def prepare_ca():
     atomic(STATE / "trust/ca.pem", (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
     atomic(STATE / "trust/bundle.pem", CA_BUNDLE.read_text() +
            (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
+    # Browser-only secrets (images/browser.sh passes browser.env to --secrets).
+    private_dir("browser-secrets", 1000)
     for name, num in (("gmail", 3), ("missive", 4), ("slack", 6)):
         tls = private_dir("services/" + name + "/tls", 1000)
         valid = (tls / "server.crt").is_file() and subprocess.run(

@@ -21,4 +21,9 @@ if [ "${FEN_SHARED_BROWSER:-}" = 1 ]; then
 else
     set -- --isolated
 fi
+# Logins the agent types by name (browser_type / browser_fill_form text
+# "CODERBYTE_PASSWORD"); Playwright replaces the values in every tool result.
+if [ -r /browser-secrets/browser.env ]; then
+    set -- "$@" --secrets /browser-secrets/browser.env
+fi
 exec playwright-mcp --port 8930 --host 127.0.0.1 --allowed-hosts '*' --executable-path /usr/bin/chromium --no-sandbox --output-dir /tmp/fen-output --proxy-server http://gateway:8080 --viewport-size 1080x720 "$@"

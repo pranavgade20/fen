@@ -549,6 +549,10 @@ The bridge keeps large results out of the model's context. A tool result over 20
 
 The browser shares no files with the agent. Screenshots, downloads and other files Playwright writes stay in the browser container's `/tmp`, and a wrapper there (`images/playwright-files.mjs`) attaches them to the tool result (up to 25 MB each), where the bridge saves them. Files in the workspace cannot be uploaded to pages.
 
+### Browser logins
+
+To let agents log in to a site without the password reaching the transcript, put it in `$FEN_STATE/browser-secrets/browser.env` (dotenv, readable by uid 1000, e.g. `CODERBYTE_PASSWORD=...`). Browsers mount that folder read-only and pass the file to Playwright MCP's `--secrets`. The agent types the name (`browser_type` or `browser_fill_form` with text `CODERBYTE_PASSWORD`); the browser fills in the value, the echoed code shows `process.env['CODERBYTE_PASSWORD']`, and the value is replaced by `<secret>CODERBYTE_PASSWORD</secret>` in every tool result. Playwright calls this a convenience, not a security boundary: the browser holds the value, and only exact matches are redacted. Browsers started afterwards pick up changes.
+
 ### Sharing one browser
 
 By default each run gets its own browser with an in-memory profile. To have runs share one browser instead, so agents see the same tabs, cookies and logins:
