@@ -377,6 +377,24 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b'p%40ss', out)
         self.assertEqual(out.count(b'<secret>CODERBYTE_PASSWORD</secret>'), 3)
 
+    async def test_version_reports_installed_commit_and_whether_this_process_runs_it(self):
+        self.g.version_file = Path(self.temp.name) / 'version.json'
+        f = self.flow('/version'); f.request.method = 'GET'
+        await self.g.requestheaders(f)
+        self.assertIsNone(json.loads(f.response.content)['gateway']['runs_installed_code'])
+        self.g.version_file.write_text(json.dumps({'commit': 'a' * 40, 'gateway_code': dict(self.g.code)}))
+        f = self.flow('/version'); f.request.method = 'GET'
+        await self.g.requestheaders(f)
+        body = json.loads(f.response.content)
+        self.assertEqual((body['installed'], body['gateway']['runs_installed_code']), ({'commit': 'a' * 40}, True))
+        self.g.version_file.write_text(json.dumps({'commit': 'b' * 40, 'gateway_code': {'gateway.py': 'other'}}))
+        f = self.flow('/version'); f.request.method = 'GET'
+        await self.g.requestheaders(f)
+        self.assertFalse(json.loads(f.response.content)['gateway']['runs_installed_code'])
+        f = self.flow('/version'); f.request.headers['authorization'] = 'Bearer wrong'
+        await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code, 401)
+
     async def test_routes_without_confirm_tools_still_stream(self):
         f = self.flow('/mcp/gmail')
         await self.g.requestheaders(f)
