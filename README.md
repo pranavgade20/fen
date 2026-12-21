@@ -458,6 +458,8 @@ Claude runs skip permission checks by default (the container is the boundary). `
 fen run --auto --approver /run/agi/approve.sock --account alice claude -p "..."
 ```
 
+Runs with an approver can also propose work for later: the `fen` MCP gains a `schedule` tool (a prompt, and either one date-time or a daily, weekday or weekly time). Fen passes the proposal to the approver, which asks its person, keeps the schedule and starts the later run itself; see [scheduling through the approver](docs/events-and-control.md#scheduling-through-the-approver).
+
 To keep several Claude accounts on one host, give a run an account name. Only that account's credentials and `.claude.json` are separate (in `~/.fen-accounts/NAME/`); every other `~/.claude` entry (memory, transcripts, settings, skills, plugins) links to the shared `~/.claude-docker`, so runs on different accounts share them. Entries created later only by an account run stay with that account.
 
 ```sh

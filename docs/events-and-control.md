@@ -246,3 +246,27 @@ URL-encoded) with `<secret>NAME</secret>`, holding back a short tail so a value 
 `accept-encoding` is dropped on browser requests so responses stay uncompressed. The threat model is accidental or
 prompt-injected disclosure outside an approved login: once a login is allowed the value is in the page, and code the agent
 runs there (`browser_evaluate`, `browser_run_code_unsafe`) could read or transform it until the page moves on.
+
+## Scheduling through the approver
+
+Runs with an approver get a `schedule` tool on the `fen` MCP (`images/mcp.py`), so an agent can propose a task for a
+later run: `prompt`, plus either `at` (one ISO 8601 date-time with an offset) or `every` (`daily`, `weekdays`, `weekly`)
+with `time`, `timezone` and, for weekly, `weekday`. Fen keeps no schedule and starts nothing by itself. The tool sends
+the proposal over the hook's socket as a permission request, and whoever approves it owns the timer and the later run:
+
+```json
+{"type": "permission_request", "run_id": "20261020-120000-example", "tool_name": "mcp__fen__schedule", "mcp_server": "fen",
+ "permission_mode": "schedule", "tool_input": {"prompt": "Check that PR 12 merged", "at": "2026-12-22T15:00:00+00:00"}}
+```
+
+```json
+{"behavior": "allow", "updatedInput": {"id": 7, "prompt": "Check that PR 12 merged", "at": "2026-12-22T15:00:00+00:00"}}
+{"behavior": "deny", "message": "at is in the past"}
+```
+
+An approver that takes the schedule on validates it, asks its person, saves it and answers `allow` with what it saved as
+`updatedInput`; the agent sees that as the tool's result. `allow` without `updatedInput` means the approver knows
+nothing about scheduling, and the tool reports that nothing was scheduled. Only requests with
+`"permission_mode": "schedule"` are proposals: Claude's own auto-mode prompt about calling the tool arrives first with
+its usual mode, and an approver can allow that one without asking, since the tool then asks itself. The call waits as
+long as any permission prompt (about an hour). Runs without an approver are not offered the tool.

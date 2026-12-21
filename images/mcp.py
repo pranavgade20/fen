@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import runpy
 import signal
+import socket
 import sys
 import uuid
 
@@ -22,6 +23,22 @@ TOOLS = [
          "server": {"type": "string"}, "name": {"type": "string"}, "arguments": {"type": "object"}},
          "required": ["server", "name", "arguments"], "additionalProperties": False}},
 ]
+# Offered only to runs with an approver (fen run --approver), which decides and keeps the schedule.
+SCHEDULE = {
+    "name": "schedule", "description":
+    "Propose a task for an agent to run later, once or repeating. A person must approve it, so this call can wait "
+    "up to an hour; if they decline or don't answer, nothing is scheduled. The later run may start without this "
+    "conversation, so write prompt as complete instructions: what to do, where things are, what to report. "
+    "Give either at, or every with time and timezone.",
+    "inputSchema": {"type": "object", "properties": {
+        "prompt": {"type": "string", "description": "Self-contained instructions for the later run."},
+        "at": {"type": "string", "description": "One run: ISO 8601 date-time with a UTC offset, e.g. 2026-12-22T15:00:00+00:00."},
+        "every": {"type": "string", "enum": ["daily", "weekdays", "weekly"], "description": "Repeating runs, instead of at."},
+        "time": {"type": "string", "description": "With every: local time as HH:MM, 24-hour."},
+        "weekday": {"type": "string", "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+                    "description": "With every=weekly."},
+        "timezone": {"type": "string", "description": "With every: IANA time zone, e.g. Europe/London."}},
+        "required": ["prompt"], "additionalProperties": False}}
 MANAGER_TOOLS = [
     {'name': 'read', 'description': 'Read an agent terminal. Omit run_id to list agents for this operator.',
      'inputSchema': {'type': 'object', 'properties': {
@@ -62,8 +79,9 @@ class ManagerBridge:
 
 
 class Bridge:
-    def __init__(self, config=Path('/run/fen/client.json'), host='gateway', port=8081):
-        self.config, self.host, self.port = Path(config), host, port
+    def __init__(self, config=Path('/run/fen/client.json'), host='gateway', port=8081,
+                 approval=Path('/run/fen-approval/fen.sock')):
+        self.config, self.host, self.port, self.approval = Path(config), host, port, Path(approval)
         self.sessions = {}
         self.processes = {}
 
@@ -145,6 +163,30 @@ class Bridge:
                 self.sessions[server] = (None, result.get('protocolVersion'))
         return self.exchange(server, method, params, config)
 
+    def schedule(self, arguments):
+        """Ask the run's approver to schedule a later run, over the socket the permission hook uses.
+
+        Fen keeps no schedule: an approver that takes one on answers allow with the saved schedule as
+        updatedInput. A bare allow comes from an approver without scheduling, so it is not a success.
+        """
+        request = {'tool_name': 'mcp__fen__schedule', 'tool_input': arguments, 'mcp_server': 'fen',
+                   'permission_mode': 'schedule'}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(3700)
+            connection.connect(str(self.approval))
+            with connection.makefile('rwb') as stream:
+                stream.write(json.dumps(request).encode() + b'\n')
+                stream.flush()
+                response = json.loads(stream.readline(4 * 1024 * 1024))
+        if not response.get('ok'):
+            raise ValueError('Not scheduled: ' + str(response.get('error', 'the approver gave no decision')))
+        decision = response['result']
+        if decision.get('behavior') != 'allow':
+            raise ValueError('Not scheduled: ' + (decision.get('message') or 'declined'))
+        if not isinstance(decision.get('updatedInput'), dict):
+            raise ValueError("Not scheduled: this run's approver does not keep schedules")
+        return {'content': [{'type': 'text', 'text': 'Scheduled: ' + json.dumps(decision['updatedInput'])}]}
+
     def handle(self, request):
         method, params = request.get('method'), request.get('params', {})
         if not isinstance(params, dict):
@@ -155,7 +197,7 @@ class Bridge:
         if method == 'ping':
             return {}
         if method == 'tools/list':
-            return {'tools': TOOLS}
+            return {'tools': TOOLS + [SCHEDULE] if self.approval.exists() else TOOLS}
         if method != 'tools/call':
             raise ValueError('Unsupported method')
         config = json.loads(self.config.read_text())
@@ -174,6 +216,8 @@ class Bridge:
             value = {'servers': config['mcps']} if server is None else self.remote(
                 server, 'tools/list', {k: args[k] for k in ('cursor',) if k in args}, config)
             return {'content': [{'type': 'text', 'text': json.dumps(value)}]}
+        if params.get('name') == 'schedule' and self.approval.exists():
+            return self.schedule(args)
         if params.get('name') == 'call_tool':
             if not isinstance(args.get('name'), str) or not isinstance(args.get('arguments'), dict):
                 raise ValueError('Expected a tool name and arguments object')
