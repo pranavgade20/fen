@@ -388,7 +388,21 @@ images were built, which containers run which image, and a warning for any runni
 container still on an older image. During `fen update` the installer prints the commit
 and warns when a filesystem source is behind its upstream (it checks with
 `git ls-remote`; it never fetches or pulls). Agents can read the same commit and build
-time, without paths or hosts, at `/run/fen/version.json`.
+time, without paths or hosts, at `/run/fen/version.json` (as installed when their run
+started).
+
+Agents can also ask the gateway, with their own key and no approval:
+
+```sh
+curl -s --noproxy gateway http://gateway:8081/version \
+  -H "X-Agent-Key: $(python3 -c 'import json; print(json.load(open("/run/fen/client.json"))["token"])')"
+```
+
+It returns the currently installed version (commit, branch, upstream state, install and
+build times) and, for the gateway process itself, when it started, the SHA-256 of the code
+it is running, and `runs_installed_code`: `false` means the gateway is still on older code
+than the installed source (restart it with `fen up`), `null` means fen hasn't published
+the expected code yet. `fen build` and `fen up` publish it in `$FEN_STATE/config/version.json`.
 
 To install from a Git repository instead, pass its URL:
 

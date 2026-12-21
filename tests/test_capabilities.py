@@ -1,5 +1,6 @@
 import argparse
 from contextlib import contextmanager, redirect_stdout
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -436,6 +437,16 @@ class VersionTests(unittest.TestCase):
             with patch.object(fen, "VERSION", path):
                 self.assertNotIn("source", fen.agent_version())
                 self.assertEqual(fen.agent_version()["commit"], "a" * 40)
+                root = Path(tmp) / "root"
+                (root / "gateway").mkdir(parents=True)
+                (root / "gateway/gateway.py").write_text("code")
+                with patch.object(fen, "ROOT", root), patch.object(fen, "STATE", Path(tmp) / "state"), \
+                        patch.object(fen, "chown"):
+                    fen.publish_version()
+                published = json.loads((Path(tmp) / "state/config/version.json").read_text())
+                self.assertEqual(published["commit"], "a" * 40)
+                self.assertNotIn("source", published)
+                self.assertEqual(published["gateway_code"], {"gateway.py": hashlib.sha256(b"code").hexdigest()})
 
 
 class ListingTests(unittest.TestCase):

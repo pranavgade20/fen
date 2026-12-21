@@ -34,6 +34,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / "host.json"
 VERSION = ROOT / "version.json"  # written by install.py (source commit) and fen build (build time, images)
+GATEWAY_CODE = ("gateway.py", "llm.py", "health.py")  # what the gateway image copies; it hashes the same files
 # On macOS, Fen runs as the logged-in user against Docker Desktop. There is no
 # root controller: the user already controls Docker Desktop's VM.
 MACOS = sys.platform == "darwin"
@@ -2267,6 +2268,7 @@ def record_build():
     info = load(VERSION, {})
     info |= {"built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "images": image_ids(compose_images())}
     atomic(VERSION, info, 0o644)
+    publish_version()
 
 
 def running_containers():
@@ -2317,6 +2319,14 @@ def version_report(info, current, containers):
     return lines
 
 
+def publish_version():
+    """Share the installed version with the gateway (via its /config mount), which serves it to agents at
+    http://gateway:8081/version together with the code it is actually running."""
+    code = {name: hashlib.sha256((ROOT / "gateway" / name).read_bytes()).hexdigest()
+            for name in GATEWAY_CODE if (ROOT / "gateway" / name).is_file()}
+    atomic(STATE / "config/version.json", agent_version() | {"gateway_code": code}, 0o644)
+
+
 def agent_version():
     """The part of version.json agents may read (no paths or hosts): mounted at /run/fen/version.json."""
     info = load(VERSION, {})
@@ -2326,6 +2336,7 @@ def agent_version():
 
 def up():
     install_firewall()
+    publish_version()
     services = ["gateway"]
     mcps = enabled_mcps()
     if "gmail" in mcps:

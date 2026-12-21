@@ -4,6 +4,7 @@ The kernel firewall is the enforcement boundary. This addon adds identity,
 credential injection, destination checks, and request/model-call audit logs.
 """
 import asyncio
+import hashlib
 import hmac
 import functools
 import inspect
@@ -97,6 +98,12 @@ class Gateway:
         self.ssh_server = None
         self.llm_calls = {}
         self.llm_directory = Path(os.environ.get('FEN_LLM_LOGS', '/logs/llm'))
+        # What this process is running, for GET /version; fen publishes what it should run in /config/version.json.
+        self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        here = Path(__file__).resolve().parent
+        self.code = {name: hashlib.sha256((here / name).read_bytes()).hexdigest()
+                     for name in ("gateway.py", "llm.py", "health.py") if (here / name).is_file()}
+        self.version_file = Path(os.environ.get("FEN_VERSION_FILE", "/config/version.json"))
         self.watcher = None
         self.refresh_policy()
         self.audit = audit or logging.getLogger("agent-audit")
@@ -390,6 +397,10 @@ class Gateway:
             if path == "/health":
                 flow.response = http.Response.make(200, b'{"status":"ok"}', {"content-type":"application/json"})
                 return
+            if path == "/version":
+                flow.response = http.Response.make(200, json.dumps(self.version(), indent=2).encode(),
+                                                   {"content-type": "application/json", "cache-control": "no-store"})
+                return
             if path.startswith("/openai/v1/") or path.startswith("/anthropic/v1/"):
                 provider = path.split("/")[1]
                 key = self.secret(provider + "-key")
@@ -547,6 +558,18 @@ class Gateway:
         result = {"isError": True, "content": [{"type": "text", "text": text}]}
         flow.response = http.Response.make(200, json.dumps({"jsonrpc": "2.0", "id": call.get("id"), "result": result}),
                                            {"content-type": "application/json", "cache-control": "no-store"})
+
+    def version(self):
+        """The installed Fen version (no paths or hosts) and whether this gateway process runs that code."""
+        try:
+            installed = json.loads(self.version_file.read_text())
+        except (OSError, ValueError):
+            installed = {}
+        expected = installed.pop("gateway_code", None)
+        return {"installed": installed,
+                "gateway": {"started_at": self.started_at, "code": self.code,
+                            # None: fen hasn't published the expected code yet (older fen, or no build/up since).
+                            "runs_installed_code": None if not expected else expected == self.code}}
 
     async def confirm(self, flow):
         """Ask the run's approver before forwarding a tools/call for a route's confirm_tools.
