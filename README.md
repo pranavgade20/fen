@@ -376,6 +376,20 @@ the source takes effect when you run `fen update`. Each update (and `fen build`)
 also installs the newest published Claude Code and Codex in the agent images;
 if npm cannot be reached, the versions pinned in `compose.yaml` are used.
 
+To see what is installed:
+
+```sh
+fen version          # add --json for the raw record
+```
+
+It shows the source and commit the install came from (with uncommitted changes and
+submodule commits), whether the remote branch had moved on at install time, when the
+images were built, which containers run which image, and a warning for any running
+container still on an older image. During `fen update` the installer prints the commit
+and warns when a filesystem source is behind its upstream (it checks with
+`git ls-remote`; it never fetches or pulls). Agents can read the same commit and build
+time, without paths or hosts, at `/run/fen/version.json`.
+
 To install from a Git repository instead, pass its URL:
 
 ```sh

@@ -33,6 +33,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SETTINGS = ROOT / "host.json"
+VERSION = ROOT / "version.json"  # written by install.py (source commit) and fen build (build time, images)
 # On macOS, Fen runs as the logged-in user against Docker Desktop. There is no
 # root controller: the user already controls Docker Desktop's VM.
 MACOS = sys.platform == "darwin"
@@ -969,6 +970,8 @@ def write_client_config(record):
     atomic(directory / "client.json", {"token": token, "mcps": record["mcps"], "servers": local,
            "capabilities": capabilities(record), "manager": record.get("manager", False),
            "auto": record.get("auto", False)}, 0o644)
+    # Lets an agent see which Fen build it runs under (cat /run/fen/version.json).
+    atomic(directory / "version.json", agent_version(), 0o644)
     grants = record.get("ssh", {})
     atomic(directory / "known_hosts", "".join(line + "\n" for line in known_host_lines(
         [known_hosts_name(grant["host"], grant["port"]) for grant in grants.values()])), 0o644)
@@ -2237,6 +2240,90 @@ def configure(name=None, value=None):
             print(f"{option} = {str(bool(CFG.get(option))).lower()}  # {OPTIONS[option]}")
 
 
+def build_profiles():
+    return ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "runs", "tools"]
+
+
+def image_ids(names):
+    """{image name: {"id", "created"}} for the local images that exist."""
+    images = {}
+    for name in names:
+        result = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}} {{.Created}}", name],
+                                capture_output=True, text=True)
+        if result.returncode == 0 and result.stdout.strip():
+            image_id, created = result.stdout.split(None, 1)
+            images[name] = {"id": image_id, "created": created.strip()}
+    return images
+
+
+def compose_images():
+    names = command(*compose_args(*(arg for profile in build_profiles() for arg in ("--profile", profile)),
+                                  "config", "--images"), capture_output=True, text=True).stdout.split()
+    return sorted(set(names))
+
+
+def record_build():
+    """Add the build time and the image IDs just built to version.json, so fen version can spot stale containers."""
+    info = load(VERSION, {})
+    info |= {"built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "images": image_ids(compose_images())}
+    atomic(VERSION, info, 0o644)
+
+
+def running_containers():
+    """Fen's running containers: name, image name, image ID and start time."""
+    ids = subprocess.run(["docker", "ps", "-q", "--filter", "label=com.docker.compose.project=fen"],
+                         capture_output=True, text=True).stdout.split()
+    if not ids:
+        return []
+    result = subprocess.run(["docker", "inspect", "--format",
+                             "{{.Name}} {{.Config.Image}} {{.Image}} {{.State.StartedAt}}", *ids],
+                            capture_output=True, text=True)
+    containers = []
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 4:
+            containers.append({"name": parts[0].lstrip("/"), "image": parts[1], "image_id": parts[2], "started": parts[3]})
+    return containers
+
+
+def version_report(info, current, containers):
+    """What fen version prints: the installed source, the build, and containers still on an older image."""
+    lines = []
+    source = info.get("source") or {}
+    where = source.get("path") or source.get("url") or "unknown source"
+    lines.append(f"Source:    {where} ({source.get('kind', '?')}" + (f", {source['ref']}" if source.get("ref") else "") + ")")
+    if info.get("commit"):
+        lines.append(f"Commit:    {info['commit'][:12]} on {info.get('branch')} ({info.get('commit_date')})"
+                     + (" + uncommitted changes" if info.get("dirty") else ""))
+        lines.append(f"           {info.get('subject', '')}")
+        upstream = info.get("upstream")
+        if upstream:
+            head = (upstream.get("head") or "?")[:12]
+            lines.append(f"Upstream:  {upstream['name']} at {head}: {upstream['state']} when installed")
+        for name, sub in (info.get("submodules") or {}).items():
+            lines.append(f"Submodule: {name} {sub['commit'][:12]}" + ("" if sub["matches_recorded"] else " (differs from recorded)"))
+    else:
+        lines.append("Commit:    not recorded (installed before fen version existed, or not a Git checkout)")
+    lines.append(f"Installed: {info.get('installed_at', 'unknown')}")
+    lines.append(f"Built:     {info.get('built_at', 'unknown')}")
+    stale = [c for c in containers if c["image"] in current and c["image_id"] != current[c["image"]]["id"]]
+    for image, entry in sorted(current.items()):
+        users = [c["name"] for c in containers if c["image"] == image]
+        lines.append(f"Image:     {image} {entry['id'].split(':')[-1][:12]} built {entry['created'][:19]}"
+                     + (f", running in {', '.join(users)}" if users else ""))
+    for container in stale:
+        lines.append(f"Warning: {container['name']} (started {container['started'][:19]}) runs an older {container['image']};"
+                     " restart it (fen up, or end the run) to use the current build.")
+    return lines
+
+
+def agent_version():
+    """The part of version.json agents may read (no paths or hosts): mounted at /run/fen/version.json."""
+    info = load(VERSION, {})
+    return {key: info[key] for key in ("commit", "commit_date", "subject", "branch", "dirty", "upstream",
+                                       "submodules", "installed_at", "built_at") if key in info}
+
+
 def up():
     install_firewall()
     services = ["gateway"]
@@ -2274,6 +2361,8 @@ def main(argv=None):
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
     sub.add_parser("update", help="Reinstall from the original install source and rebuild with the latest Claude Code and Codex")
+    p = sub.add_parser("version", help="Show the installed source commit, when it was built, and containers on older images")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("config", help="Show or change host settings: " + ", ".join([*OPTIONS, *TEXT_OPTIONS]))
     p.add_argument("name", nargs="?", choices=sorted([*OPTIONS, *TEXT_OPTIONS]))
     p.add_argument("value", nargs="?")
@@ -2372,9 +2461,17 @@ def main(argv=None):
     elif args.action == "config":
         configure(args.name, args.value)
     elif args.action == "build":
-        profiles = ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "runs", "tools"]
-        compose(*(arg for profile in profiles for arg in ("--profile", profile)), "build",
+        compose(*(arg for profile in build_profiles() for arg in ("--profile", profile)), "build",
                 env=os.environ | latest_cli_versions())
+        record_build()
+    elif args.action == "version":
+        info = load(VERSION, {})
+        current = image_ids(compose_images())
+        containers = running_containers()
+        if args.json:
+            print(json.dumps({**info, "current_images": current, "containers": containers}, indent=2))
+        else:
+            print("\n".join(version_report(info, current, containers)))
     elif args.action == "up":
         up()
     elif args.action in ("run", "manage"):
