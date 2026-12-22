@@ -52,3 +52,24 @@ To move the filesystem source, switch to a different source, or migrate an old
 installation, rerun `./install.sh` from the desired directory (or pass a Git URL).
 Existing network settings, blocked networks, operator, state path, credentials
 and login state are retained without repeating the original flags.
+
+## Integration setup scripts
+
+Add an executable named `integrations/NAME/config` with a shebang, then run
+`fen update` on the host. Fen discovers it automatically. You can use any
+language installed on the host.
+
+* Start the name with a letter and use up to 64 letters, digits, underscores
+  or hyphens. Host settings reserve their names. Fen ignores symlinks.
+* `fen config NAME` starts the script as the invoking user. It inherits the
+  current directory and terminal. Locate sibling files relative to the script.
+* Fen forwards all remaining arguments literally, including `--help`, and
+  returns the script's exit status. Make `--help` usable before setup.
+* Use the absolute launcher path in `FEN_BIN` for Fen operations. For example,
+  a shell script can run `"$FEN_BIN" config share_browser`. Use stdin for
+  `fen secret` and keep credentials out of arguments, logs and environment variables.
+
+For development, preview your helper with
+`python3 -I scripts/fen.py config NAME --help`. Installed Fen discovers helpers
+only in its installed source. A project's working directory and the MCP
+catalog cannot register host scripts.

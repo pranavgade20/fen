@@ -140,7 +140,8 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         # A live patch by a pre-upgrade controller restores this older registry shape.
         for method in ('users.list', 'users.conversations', 'conversations.history', 'conversations.replies',
                        'search.messages', 'files.info'):
-            self.assertTrue(await allowed('https://example.slack.com/api/' + method), method)
+            for host in ('example.slack.com', 'mats-research.enterprise.slack.com', 'example.region-2.slack.com'):
+                self.assertTrue(await allowed(f'https://{host}/api/{method}'), (host, method))
         self.assertFalse(await allowed(draft))
         self.assertFalse(await allowed('https://slack.com/api/chat.postMessage'))
         self.g.clients[ip]['reads'] = ['conversations.history', 'chat.postMessage']
@@ -148,9 +149,15 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         for enabled in (True, False):
             self.g.clients[ip]['drafts'] = enabled
             self.assertEqual(await allowed(draft), enabled)
+            self.assertEqual(await allowed('https://example.region-2.slack.com/api/drafts.create'), enabled)
             self.assertFalse(await allowed(draft, 'GET'))
             self.assertFalse(await allowed(draft + '?send=true'))
             for url in ['https://hooks.slack.com/services/test', 'https://example.slack.com/api/chat.postMessage',
+                        'https://example.region-2.slack.com/api/chat.postMessage',
+                        'https://example.region.extra.slack.com/api/conversations.history',
+                        'https://example.region.slack.com.fake/api/conversations.history',
+                        'https://example.-region.slack.com/api/conversations.history',
+                        'https://example.region.slack.com:8443/api/conversations.history',
                         'https://slack.com/api/conversations.history', 'https://example.slack.com/api/conversations.history?send=true',
                         'https://example.slack.com/api/chat.scheduleMessage', 'https://example.slack.com/api/drafts.send',
                         'https://example.slack.com/api/files.completeUploadExternal', 'https://example.slack.com/api/unknown',

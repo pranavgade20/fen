@@ -92,7 +92,7 @@ def slack_user_allowed(client, req):
         return (req.method == "GET" and path.startswith("/files-pri/")
                 and ".." not in path and "%2e" not in path.lower())
     if (req.method != "POST" or req.path != path or not path.startswith("/api/")
-            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.slack\.com", host)):
+            or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,2}slack\.com", host)):
         return False
     if path == "/api/drafts.create":
         return client.get("drafts") is True

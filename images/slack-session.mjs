@@ -9,18 +9,49 @@ const maxFileBytes = 100 * 1024 * 1024;
 // Only deliberate, non-sensitive errors may be returned to an MCP caller.
 export class SlackError extends Error {}
 
+// Keep Slack's reason for rejecting a session, without echoing the response body.
+const sessionErrors = new Map([
+  ['invalid_auth', 'Check whether Slack allows access from this host. Refresh the saved session with fen config slack_user --reauth WORKSPACE.'],
+  ['not_authed', 'Slack did not receive authentication.'],
+  ['token_expired', 'Refresh the session with fen config slack_user --reauth WORKSPACE.'],
+  ['token_revoked', 'Replace the revoked session with fen config slack_user --reauth WORKSPACE.'],
+  ['account_inactive', 'Check the account and workspace status in Slack.'],
+]);
+
+function checkSession(method, data) {
+  if (data?.ok === false && sessionErrors.has(data.error)) {
+    throw new SlackError(`Slack ${method} failed (${data.error}). ${sessionErrors.get(data.error)}`);
+  }
+}
+
+function checked(method, data) {
+  checkSession(method, data);
+  if (data?.ok !== true) {
+    const code = typeof data?.error === 'string' && /^[a-z_]{1,50}$/.test(data.error) ? data.error : 'unknown_error';
+    throw new SlackError(`Slack ${method} failed (${code}).`);
+  }
+  return data;
+}
+
+function validSubdomain(value) {
+  if (typeof value !== 'string') return false;
+  const labels = value.split('.');
+  return labels.length <= 2 && labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
 export function loadSessions(directory) {
   const sessions = new Map();
   for (const name of readdirSync(directory).sort()) {
-    if (!/^[a-z][a-z0-9-]{0,31}$/.test(name)) continue;
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) continue;
     const path = join(directory, name);
     try {
       const file = lstatSync(path);
       if (!file.isFile() || (file.mode & 0o077)) throw new Error();
       const {subdomain, token, cookie} = JSON.parse(readFileSync(path, 'utf8'));
-      if (typeof subdomain !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(subdomain)
-          || typeof token !== 'string' || !/^xoxc-[A-Za-z0-9_-]+$/.test(token)
-          || typeof cookie !== 'string' || !/^xoxd-(?:[A-Za-z0-9+/=_-]|%[0-9a-fA-F]{2})+$/.test(cookie)) {
+      if (!validSubdomain(subdomain)
+          || typeof token !== 'string' || token === 'xoxc-placeholder' || !/^xoxc-[A-Za-z0-9_-]+$/.test(token)
+          || typeof cookie !== 'string' || cookie === 'xoxd-placeholder'
+          || !/^xoxd-(?:[A-Za-z0-9+/=_-]|%[0-9a-fA-F]{2})+$/.test(cookie)) {
         throw new Error();
       }
       sessions.set(name, new SlackSession(subdomain, token, cookie));
@@ -29,7 +60,7 @@ export function loadSessions(directory) {
       throw new Error(`Invalid Slack session file ${path}. Check its contents and permissions (0600).`);
     }
   }
-  if (!sessions.size) throw new Error('Configure a workspace with fen secret slack-user-session NAME.');
+  if (!sessions.size) throw new Error('Configure a workspace with fen config slack_user --login.');
   return sessions;
 }
 
@@ -40,7 +71,8 @@ class SlackSession {
   constructor(subdomain, token, cookie) {
     this.origin = `https://${subdomain}.slack.com`;
     this.#token = token;
-    this.#cookie = 'd=' + cookie;
+    // Some cookie viewers display decoded base64. Preserve existing % escapes.
+    this.#cookie = 'd=' + cookie.replace(/[+/=]/g, encodeURIComponent);
   }
 
   async #post(method, fields) {
@@ -51,24 +83,25 @@ class SlackSession {
     body.set('token', this.#token);
     const response = await fetch(`${this.origin}/api/${method}`, {
       method: 'POST', body, redirect: 'error', signal: AbortSignal.timeout(15_000),
-      headers: {Cookie: this.#cookie, Origin: 'https://app.slack.com'},
+      // Let fetch supply its own user agent and the matching multipart boundary.
+      headers: {
+        Accept: '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Accept-Encoding': 'gzip, deflate, br, zstd',
+        Origin: 'https://app.slack.com',
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
+        Cookie: this.#cookie,
+      },
     });
     if (response.status === 429) throw new SlackError('Slack rate limit reached. Try again later.');
-    if (!response.ok) throw new SlackError(`Slack returned HTTP ${response.status}.`);
+    if (!response.ok) throw new SlackError(`Slack ${method} returned HTTP ${response.status}.`);
     return response.json();
   }
 
   async read(method, fields = {}) {
     if (!reads.has(method)) throw new SlackError('Slack user API method is not allowed.');
-    const data = await this.#post(method, fields);
-    if (data.ok !== true) {
-      if (['invalid_auth', 'not_authed', 'token_revoked', 'token_expired', 'account_inactive'].includes(data.error)) {
-        throw new SlackError('Slack rejected the web session. Refresh it with fen secret slack-user-session.');
-      }
-      const code = /^[a-z_]{1,50}$/.test(data.error ?? '') ? data.error : 'unknown_error';
-      throw new SlackError(`Slack ${method} failed (${code}).`);
-    }
-    return data;
+    return checked(method, await this.#post(method, fields));
   }
 
   async createDraft({channel_id, thread_ts, text}) {
@@ -80,6 +113,7 @@ class SlackSession {
       blocks: JSON.stringify([{type: 'rich_text', elements: [section]}]),
       file_ids: '[]', is_from_composer: false,
     }).catch(() => null);
+    checkSession('drafts.create', data);
     if (['attached_draft_exists', 'draft_already_exists'].includes(data?.error)) {
       throw new SlackError('A draft already exists. Review it in Slack.');
     }

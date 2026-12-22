@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Manage Slack user sessions on the Fen host."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import select
+import shlex
+import subprocess
+import sys
+import termios
+from urllib.parse import parse_qs, urlsplit
+
+SESSION = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/slack_session.py"))
+LIMIT = 1024 * 1024
+PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
+# Take the workspace only from the opening HTTPS URL, never from headers or data.
+CURL_WORKSPACE_URL = re.compile(
+    rb"""curl[ \t]+(?:--url(?:[ \t]+|=))?['"]?https://"""
+    rb"""(?P<subdomain>[a-z0-9.-]+)\.slack\.com(?::443)?(?=[/?#'"\s]|$)""",
+    re.IGNORECASE)
+
+
+def workspace_subdomain(curl):
+    match = CURL_WORKSPACE_URL.match(curl.lstrip())
+    if not match:
+        raise ValueError("Expected cURL starting with a Slack workspace HTTPS URL.")
+    subdomain = match["subdomain"].decode("ascii").lower()
+    if not SESSION["SUBDOMAIN"].fullmatch(subdomain) or subdomain in {"app", "api", "files", "hooks", "www"}:
+        raise ValueError("Expected a Slack workspace subdomain.")
+    return subdomain
+
+
+def form_tokens(body):
+    # Browsers can copy multipart bodies as Bash $'...' with literal CRLF escapes.
+    body = body.removeprefix("$").replace(r"\r\n", "\n").replace("\r\n", "\n")
+    if body.startswith("--"):
+        return re.findall(r'(?im)^content-disposition: *form-data; *name="token"\n\n([^\n]*)', body)
+    return parse_qs(body, keep_blank_values=True).get("token", [])
+
+
+def session_from_curl(curl, subdomain):
+    # Parse a single request as text, without executing commands or reading files.
+    try:
+        words = iter(shlex.split(re.sub(r"\\\r?\n", "", curl.decode())))
+        next(words)  # curl
+        url = next(words)
+        url = urlsplit(next(words) if url == "--url" else url.removeprefix("--url="))
+    except (StopIteration, ValueError):
+        raise ValueError("Could not parse cURL. Paste one complete request.") from None
+    host = f"{subdomain}.slack.com"
+    if url.scheme != "https" or url.netloc.lower() not in (host, host + ":443"):
+        raise ValueError("Expected a Slack workspace HTTPS URL.")
+    tokens = set(parse_qs(url.query, keep_blank_values=True).get("token", []))
+    cookies = set()
+    for word in words:
+        if word in ("--compressed", "--globoff", "--http2", "--http1.1", "-s", "--silent"):
+            continue
+        option, equals, value = word.partition("=")
+        if not equals:
+            value = next(words, None)
+        if value is None:
+            raise ValueError("Incomplete cURL. Paste one complete request.")
+        if option in ("-X", "--request", "-A", "--user-agent", "-e", "--referer"):
+            continue
+        if option in ("-H", "--header"):
+            name, _, value = value.partition(":")
+            if name.lower() == "authorization":
+                scheme, _, token = value.strip().partition(" ")
+                if scheme.lower() == "bearer":
+                    tokens.add(token.strip())
+            if name.lower() != "cookie":
+                continue
+        elif option in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode",
+                        "-F", "--form", "--form-string"):
+            tokens.update(form_tokens(value))
+            continue
+        elif option not in ("-b", "--cookie"):
+            raise ValueError("Unsupported cURL option or extra URL. Paste one browser request.")
+        for pair in value.split(";"):
+            key, _, cookie = pair.strip().partition("=")
+            if key == "d":
+                cookies.add(cookie)
+
+    for label, values in (("session token", tokens), ("d cookie", cookies)):
+        if len(values) != 1:
+            raise ValueError(f"Expected one {label}. Paste the complete Slack request.")
+    session = json.dumps({"subdomain": subdomain, "token": tokens.pop(), "cookie": cookies.pop()})
+    try:
+        SESSION["parse"](session)
+    except ValueError:
+        raise ValueError("Invalid Slack session. Check the token and cookie in the request.") from None
+    return session
+
+
+def run_fen(*args, session=None):
+    launcher = os.environ.get("FEN_BIN", "")
+    if not os.path.isabs(launcher):
+        raise ValueError("Run this helper through fen config slack_user.")
+    return subprocess.run([launcher, "secret", "slack-user-session", *args],
+                          input=session, text=True).returncode
+
+
+def read_paste(fd):
+    raw = bytearray()
+    while len(raw) <= LIMIT + len(PASTE_START) + len(PASTE_END):
+        chunk = os.read(fd, 8192)
+        if not chunk or b"\x04" in chunk:
+            raise EOFError
+        raw.extend(chunk)
+        if not raw.endswith((b"\n", b"\r")):
+            continue
+        if raw.startswith(PASTE_START):
+            # Newlines inside a bracketed paste are data. Enter submits the record.
+            if PASTE_END not in raw:
+                continue
+            raw = raw.removeprefix(PASTE_START).rstrip().removesuffix(PASTE_END)
+        elif select.select([fd], [], [], 0.3)[0]:
+            # Allow multiline pastes in terminals without bracketed paste.
+            continue
+        raw = raw.rstrip()
+        if not raw:
+            raise EOFError
+        return raw
+    raise ValueError("cURL input exceeds 1 MiB.")
+
+
+def paste(login):
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise ValueError("Use an interactive terminal (ssh -t) or pipe cURL to --stdin.")
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    # Canonical terminal input silently truncates long lines before Python sees them.
+    hidden = termios.tcgetattr(fd)
+    hidden[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON)
+    hidden[6][termios.VMIN], hidden[6][termios.VTIME] = 1, 0
+    try:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
+        request = "complete Slack cURL command" if login else "opening cURL line"
+        print(f"\x1b[?2004hPaste the {request} (hidden) and press Enter > ", end="", file=sys.stderr, flush=True)
+        return read_paste(fd)
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+        print("\x1b[?2004l", file=sys.stderr, flush=True)
+
+
+def saved_name(value):
+    if not SESSION["WORKSPACE"].fullmatch(value):
+        raise argparse.ArgumentTypeError("Use a saved workspace name from fen config slack_user --list.")
+    return value
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog="fen config slack_user", allow_abbrev=False,
+        description="Manage Slack workspaces on this host. Fen reads the workspace from the URL "
+                    "and never executes cURL. With no action, preview the URL only.")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--list", action="store_true", help="List saved workspaces without contacting Slack.")
+    actions.add_argument("--login", action="store_true", help="Add or refresh a workspace from a complete cURL request.")
+    actions.add_argument("--add", action="store_true", help="Add a new workspace without replacing an existing session.")
+    actions.add_argument("--reauth", nargs="?", const=True, type=saved_name, metavar="WORKSPACE",
+                         help="Refresh an existing session. Optionally specify its saved name.")
+    actions.add_argument("--remove", "--logout", type=saved_name, metavar="WORKSPACE",
+                         help="Remove one saved session from Fen and reload the service.")
+    parser.add_argument("--stdin", action="store_true", help="Read cURL from a file or pipe instead of the hidden prompt.")
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        parser.error("Use fen config slack_user --login and paste at the prompt. "
+                     "The workspace name comes from the URL.")
+    if args.list or args.remove:
+        if args.stdin:
+            parser.error("--stdin requires an action that reads cURL.")
+        return run_fen("--list") if args.list else run_fen(args.remove, "--remove")
+    if args.stdin and sys.stdin.isatty():
+        parser.error("Pipe cURL to --stdin or omit --stdin for a hidden paste.")
+    save = args.login or args.add or args.reauth is not None
+    curl = sys.stdin.buffer.read(LIMIT + 1) if args.stdin else paste(save)
+    if len(curl) > LIMIT:
+        parser.error("cURL input exceeds 1 MiB.")
+    subdomain = workspace_subdomain(curl)
+    if save:
+        # Keep the complete host prefix in the session, and use the first
+        # label for the local filename and MCP workspace argument.
+        workspace = subdomain.partition(".")[0]
+        session = session_from_curl(curl, subdomain)
+        if args.reauth:
+            target = workspace if args.reauth is True else args.reauth
+            return run_fen(target, "--reauth", session=session)
+        if args.add:
+            return run_fen(workspace, "--add", session=session)
+        return run_fen(workspace, session=session)
+    print(f'{{"subdomain": "{subdomain}", "token": ..., "cookie": ...}}')
+    print("No session saved. Use fen config slack_user --login with the complete request.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (EOFError, KeyboardInterrupt):
+        sys.exit(130)
+    except termios.error:
+        sys.exit("fen config slack_user: Cannot control terminal echo. Pipe cURL to --stdin.")
+    except (OSError, ValueError) as error:
+        sys.exit(f"fen config slack_user: {error}")

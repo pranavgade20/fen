@@ -570,6 +570,17 @@ The bridge keeps large results out of the model's context. A tool result over 20
 
 The browser shares no files with the agent. Screenshots, downloads and other files Playwright writes stay in the browser container's `/tmp`, and a wrapper there (`images/playwright-files.mjs`) attaches them to the tool result (up to 25 MB each), where the bridge saves them. Files in the workspace cannot be uploaded to pages.
 
+### Host settings and guided setup
+
+Run `fen config` on the host to see saved settings and available setup guides. Use `fen config --help` to see the commands without loading any settings. On Linux, Fen requests sudo for administrative operations. Setup guides run as your user.
+
+```sh
+fen config share_browser             # Show one setting
+fen config share_browser true        # Change it
+```
+
+An integration can supply its own [setup script](docs/development.md#integration-setup-scripts). Fen passes the remaining arguments and the terminal through to it.
+
 ### Sharing one browser
 
 By default each run gets its own browser with an in-memory profile. To have runs share one browser instead, so agents see the same tabs, cookies and logins:
@@ -601,7 +612,6 @@ sudo fen import-google /secure/path/google
 
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
-sudo fen secret slack-user-session lisa < /secure/path/slack-session.json
 # Optional Slack bot
 sudo fen config slack_mcp_source /home/agent/projects/aisb-bots/slack-mcp
 sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
@@ -627,23 +637,26 @@ fen run -a mcp:slack_user claude
 fen patch -d mcp:slack_user RUN_ID
 ```
 
-**Set up one session per workspace.** Keep the input file private and outside the checkout. Supply the workspace subdomain, the web token and just the value of the `d` cookie with its existing percent encoding. The following values are placeholders.
+**Manage workspaces on the Fen host.** To add or refresh a workspace, run `fen config slack_user --login`. At the hidden prompt, paste one complete cURL request from your signed-in Slack workspace and press Enter. Keep the request out of shell history, chat and logs.
 
-```json
-{
-  "subdomain": "example-team",
-  "token": "xoxc-placeholder",
-  "cookie": "xoxd-placeholder"
-}
-```
+| Command | Effect |
+| --- | --- |
+| `fen config slack_user --list` | Show saved names and Slack domains locally. This does not test whether Slack still accepts each session. |
+| `fen config slack_user --login` | Add or refresh the workspace identified by the URL. |
+| `fen config slack_user --add` | Add a new workspace. Fails if the name already exists. |
+| `fen config slack_user --reauth` | Refresh an existing workspace identified by the URL. Fails if it is missing. |
+| `fen config slack_user --reauth example-team` | Refresh only the named entry, including an older alias. The pasted domain must match the saved domain. |
+| `fen config slack_user --remove example-team` | Delete only this session from Fen. `--logout example-team` has the same effect. |
 
-```sh
-sudo fen secret slack-user-session lisa < /secure/path/slack-session.json
-```
+Fen accepts one or two labels before `.slack.com`. Both `example-team.slack.com` and `example-team.enterprise.slack.com` use `example-team` as the `workspace` argument. Fen preserves the full hostname for requests and refuses to replace a saved session with one for a different host. Older sessions keep their saved names.
 
-Fen stores the session under `services/slack-user/sessions/lisa` with mode 0600 and restarts `slack-user`. Repeat with a different short name for each workspace. The service and gateway both enforce the [allowed read methods](images/slack-reads.json). Downloads use the same session and are limited to private Slack files shared in a readable conversation.
+The [helper](integrations/slack_user/config) never executes cURL. Use `--stdin` with `--add`, `--login` or `--reauth` for piped input. With no action, the helper only previews the workspace.
 
-Run the secret command again to replace an expired session. To remove a workspace, delete its session file on the host and restart `slack-user`. If you removed the last session, run `sudo fen up` to stop the service.
+Fen saves only the subdomain, token and cookie in `services/slack-user/sessions/<workspace>` with mode `0600`. Changes restart `slack-user` so all granted runs pick them up. Removing the last session stops the service. Removal leaves your Slack account, workspace membership and browser login unchanged.
+
+The service and gateway both enforce the [allowed read methods](images/slack-reads.json). Downloads use the same session and are limited to private Slack files shared in a readable conversation.
+
+When Slack rejects a session, Fen reports the method and [Slack error code](https://docs.slack.dev/reference/methods/users.list/#errors). For `invalid_auth`, check the workspace, the token and cookie pair, and whether the workspace permits access from the Fen host. Keep credentials out of bug reports.
 
 **Migrating from user OAuth.** Set up a web session for each workspace you want to keep. Existing sessions carry over during `fen update`. Workspaces with only a user OAuth token become unavailable. Fen leaves old files in `services/slack-user/credentials/` untouched and excludes them from the container. After verifying access, revoke any obsolete user tokens and remove their files. The separate bot keeps its own configuration.
 
@@ -700,6 +713,7 @@ from the installed runtime so editing source does not change active services.
 
 ```sh
 python3 -m unittest discover -s tests -p test_controller.py -v
+python3 -m unittest discover -s tests -p test_config_helpers.py -v
 python3 -m unittest discover -s tests -p test_sessions.py -v
 python3 -m unittest discover -s tests -p test_install.py -v
 python3 -m unittest discover -s tests -p test_capabilities.py -k slack -v

@@ -49,7 +49,9 @@ SLACK_WRITE_TOOLS = ["post_message", "add_reaction", "add_reactions", "upload_fi
                      "create_channel", "set_channel_details", "invite_to_channel"]
 # Configured but never granted by default: slack_user reads Slack as the operator, DMs included.
 OPT_IN_MCPS = ("slack_user",)
-SLACK_WORKSPACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+SLACK_SESSION = runpy.run_path(str(ROOT / "scripts/slack_session.py"))
+SLACK_WORKSPACE = SLACK_SESSION["WORKSPACE"]
+slack_session = SLACK_SESSION["parse"]
 SLACK_USER_READS = json.loads((ROOT / "images/slack-reads.json").read_text())
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each",
@@ -2219,6 +2221,36 @@ def run_agent(args):
             release_workspace(run_id)
 
 
+def config_helpers():
+    """Only installed integrations can provide a host command. Never search the current directory."""
+    root = ROOT / "integrations"
+    if root.is_symlink() or not root.is_dir():
+        return {}
+    helpers = {}
+    for directory in sorted(root.iterdir()):
+        name = directory.name
+        if (not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name)
+                or name in OPTIONS or name in TEXT_OPTIONS or directory.is_symlink()):
+            continue
+        script = directory / "config"
+        if not script.is_symlink() and script.is_file() and os.access(script, os.X_OK):
+            helpers[name] = script
+    return helpers
+
+
+def run_config_helper(script, args):
+    # Hand the terminal to the integration. Only ordinary Fen administrative
+    # commands that it explicitly calls (e.g. fen secret) need sudo.
+    command = [str(script), *args]
+    if os.geteuid() == 0:
+        uid = int(os.environ.get("SUDO_UID", "0")) or OPERATOR_UID
+        user = pwd.getpwuid(uid)
+        command = ["runuser", "-u", user.pw_name, "--", *command]
+    launcher = Path.home() / ".local/bin/fen" if MACOS else Path("/usr/local/bin/fen")
+    os.umask(0o077)
+    return os.execvpe(command[0], command, os.environ | {"FEN_BIN": str(launcher)})
+
+
 def configure(name=None, value=None):
     if value is not None:
         if name == "slack_mcp_source":
@@ -2250,30 +2282,103 @@ def configure(name=None, value=None):
             print(f"{option} = {CFG.get(option, '')}  # {TEXT_OPTIONS[option]}")
         else:
             print(f"{option} = {str(bool(CFG.get(option))).lower()}  # {OPTIONS[option]}")
+    if not name:
+        for helper in config_helpers():
+            print(f"fen config {helper}  # Guided setup. Add --help for options.")
+
+
+def slack_session_dir():
+    directory = STATE / "services/slack-user/sessions"
+    if directory.is_symlink():
+        raise ValueError("Refusing to use a symlink as the Slack session directory")
+    return directory
 
 
 def slack_workspaces():
     """Each private web session file defines a workspace."""
-    directory = STATE / "services/slack-user/sessions"
+    directory = slack_session_dir()
     if not directory.is_dir():
         return []
     return sorted(path.name for path in directory.iterdir()
                   if SLACK_WORKSPACE.fullmatch(path.name) and not path.is_symlink() and path.is_file())
 
 
-def slack_session(value):
-    error = "slack-user-session expects JSON with subdomain, token (xoxc-) and cookie (xoxd- value only)"
+def saved_slack_subdomain(path):
+    # Older installations used aliases. Check the stored domain, never infer
+    # the target of a refresh from the filename alone.
     try:
-        data = json.loads(value)
-    except ValueError:
-        raise ValueError(error) from None
-    if (not isinstance(data, dict) or set(data) != {"subdomain", "token", "cookie"}
-            or not all(isinstance(v, str) for v in data.values())
-            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", data["subdomain"])
-            or not re.fullmatch(r"xoxc-[A-Za-z0-9_-]+", data["token"])
-            or not re.fullmatch(r"xoxd-(?:[A-Za-z0-9+/=_-]|%[0-9a-fA-F]{2})+", data["cookie"])):
-        raise ValueError(error)
-    return data
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and info.st_size <= MAX_INPUT:
+                return slack_session(stream.read(MAX_INPUT + 1))["subdomain"]
+    except (OSError, ValueError):
+        pass  # Never include a credential or parse error in the listing.
+    return None
+
+
+def manage_slack_session(action, workspace):
+    directory = slack_session_dir()
+    if action == "list":
+        if workspace is not None:
+            raise ValueError("Listing Slack sessions takes no workspace name")
+        names = slack_workspaces()
+        if not names:
+            print("No Slack workspaces configured. Use fen config slack_user --login.")
+        for name in names:
+            domain = saved_slack_subdomain(directory / name)
+            print(name, f"{domain}.slack.com" if domain else "(invalid session file)", sep="\t")
+        return
+    if not workspace:
+        raise ValueError("Name the workspace or use fen config slack_user --login")
+    if not SLACK_WORKSPACE.fullmatch(workspace):
+        raise ValueError("Workspace names use 1 to 63 characters from a-z, 0-9 and -, starting with a letter or digit")
+    path = directory / workspace
+    if action != "remove":
+        if sys.stdin.isatty():
+            raise ValueError("Pipe the credential over stdin or use fen config slack_user --login")
+        value = sys.stdin.read(MAX_INPUT + 1)
+        if len(value) > MAX_INPUT:
+            raise ValueError("Slack session exceeds 1 MiB")
+        session = slack_session(value)
+
+    # Serialize the check, change and reload without blocking unrelated run operations.
+    with (STATE / ".slack-user.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("Expected a regular Slack session file")
+        exists = path.is_file()
+        if action in ("remove", "reauth") and not exists:
+            raise ValueError(f"No saved Slack workspace named {workspace}. Use fen config slack_user --list.")
+        if action == "add" and exists:
+            raise ValueError(f"Workspace {workspace} already exists. Use fen config slack_user --reauth {workspace}.")
+        if action == "remove":
+            path.unlink()
+            change = f"Removed {workspace} from Fen."
+        else:
+            if exists and saved_slack_subdomain(path) != session["subdomain"]:
+                raise ValueError(f"Cannot match the saved workspace {workspace} to this session. "
+                                 "No changes made. Use fen config slack_user --list.")
+            atomic(path, session, uid=1000)
+            change = f"Saved session for {workspace}."
+
+        # The service caches all sessions in memory until it exits.
+        names = slack_workspaces()
+        operation = "restart" if names else "stop"
+        try:
+            if action != "remove":
+                up()
+            compose(operation, "slack-user")
+        except (OSError, subprocess.SubprocessError) as error:
+            retry = shlex.join(compose_args(operation, "slack-user"))
+            raise RuntimeError(f"{change} Failed to {operation} slack-user. Cached sessions may still be active. "
+                               f"After fixing Docker, run {ADMIN}{retry}") from error
+        if not names:
+            print(f"{change} Stopped slack-user.")
+        elif action == "remove":
+            print(f"{change} Restarted slack-user with {', '.join(names)}.")
+        else:
+            print(f"{change} slack_user reads {', '.join(names)}. Grant it per run with -a mcp:slack_user.")
 
 
 def up():
@@ -2352,6 +2457,9 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if MACOS and os.geteuid() == 0:
         raise ValueError("On macOS, run fen as your own user, without sudo")
+    helpers = config_helpers() if argv and argv[0] == "config" else {}
+    if len(argv) >= 2 and argv[1] in helpers:
+        return run_config_helper(helpers[argv[1]], argv[2:])
     if argv and argv[0] == 'mcp':
         # Catalog edits need neither initialization nor privilege. With sudo,
         # write as its invoking user so files and commands stay user-owned.
@@ -2372,9 +2480,16 @@ def main(argv=None):
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
     sub.add_parser("update", help="Reinstall from the original install source and rebuild with the latest Claude Code and Codex")
-    p = sub.add_parser("config", help="Show or change host settings: " + ", ".join([*OPTIONS, *TEXT_OPTIONS]))
-    p.add_argument("name", nargs="?", choices=sorted([*OPTIONS, *TEXT_OPTIONS]))
-    p.add_argument("value", nargs="?")
+    settings = OPTIONS | TEXT_OPTIONS
+    config_help = ["Host settings", *(f"  {name:<20} {settings[name]}" for name in sorted(settings))]
+    if helpers:
+        config_help += ["", "Guided setup", *(f"  fen config {name} [--help]" for name in helpers)]
+    p = sub.add_parser("config", prog="fen config", help="Show or change host settings and run integration setup",
+                       description="List settings, read NAME, set NAME VALUE, or run an integration's setup guide.",
+                       epilog="\n".join(config_help),
+                       formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("name", nargs="?", metavar="NAME", choices=sorted(settings))
+    p.add_argument("value", nargs="?", metavar="VALUE")
     p = sub.add_parser("dashboard", help="Open the live agent and request dashboard")
     p.add_argument("--stream", action="store_true", help=argparse.SUPPRESS)
     for name in ("run", "manage"):
@@ -2422,9 +2537,15 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("--run")
     sub.add_parser("ssh-key", help="Print Fen's SSH public key (created on first use) for hosts granted with -a ssh:NAME")
-    p = sub.add_parser("secret")
+    p = sub.add_parser("secret", allow_abbrev=False)
     p.add_argument("name", choices=["airtable-token", "fireflies-token", "openai-key", "anthropic-key", "missive-token", "slack-token", "slack-user-session"])
-    p.add_argument("workspace", nargs="?", help="Short workspace name for slack-user-session, e.g. lisa")
+    p.add_argument("workspace", nargs="?", help="Workspace name for slack-user-session")
+    sessions = p.add_argument_group("Slack workspace operations", "Only for slack-user-session. "
+                                    "For guided setup, use fen config slack_user --help.").add_mutually_exclusive_group()
+    for action, help_text in (("list", "List saved workspaces"), ("add", "Add a new session"),
+                              ("reauth", "Refresh an existing session"), ("remove", "Remove a saved session")):
+        sessions.add_argument("--" + action, dest="session_action", action="store_const", const=action,
+                              help=help_text)
     p = sub.add_parser("import-google")
     p.add_argument("directory", type=Path)
     if argv and (argv[0] == "preset" or argv[0] not in sub.choices and not argv[0].startswith("-")):
@@ -2547,36 +2668,23 @@ def main(argv=None):
     elif args.action == "ssh-key":
         print(ssh_key().with_suffix(".pub").read_text(), end="")
     elif args.action == "secret":
-        if (args.name == "slack-user-session") != bool(args.workspace):
-            raise ValueError("Only slack-user-session takes a workspace name" if args.workspace
-                             else f"Name the workspace: fen secret {args.name} NAME (for example lisa)")
-        if args.workspace and not SLACK_WORKSPACE.fullmatch(args.workspace):
-            raise ValueError("Workspace names use a-z, 0-9 and -, starting with a letter")
+        if args.name == "slack-user-session":
+            manage_slack_session(args.session_action, args.workspace)
+            return 0
+        if args.workspace is not None or args.session_action:
+            raise ValueError("Only slack-user-session takes workspace arguments")
         if sys.stdin.isatty():
             raise ValueError("Pipe the credential over stdin; do not put credentials on the command line")
         value = sys.stdin.read().strip()
-        if args.name == "slack-user-session":
-            value = slack_session(value)
-        elif not value or "\n" in value:
+        if not value or "\n" in value:
             raise ValueError("Expected one nonempty token")
-        else:
-            value += "\n"
         path = STATE / "secrets" / args.name
         if args.name == "missive-token":
             path = STATE / "services/missive/credentials/token"
         if args.name == "slack-token":
             path = STATE / "services/slack/credentials/token"
-        if args.workspace:
-            path = STATE / "services/slack-user/sessions" / args.workspace
-        atomic(path, value, uid=1000)
-        if args.workspace:
-            # The service reads its sessions at startup.
-            up()
-            compose("restart", "slack-user")
-            print(f"Saved the {args.workspace} session. slack_user reads {', '.join(slack_workspaces())}. "
-                  "Grant it per run with -a mcp:slack_user.")
-        else:
-            print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
+        atomic(path, value + "\n", uid=1000)
+        print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":
         for name in ("oauth-client.json", "token.json"):
             if name == "oauth-client.json" and not (args.directory / name).is_file():

@@ -466,11 +466,13 @@ module['main']()
                 up.assert_called_once()
                 compose.assert_called_once_with('restart', 'slack-user')
                 for invalid in [dict(subdomain='slack.com/path'), dict(token='xoxp-test'), dict(token=None),
+                                dict(cookie=''), dict(cookie='xoxd-placeholder'), dict(token='xoxc-placeholder'),
                                 dict(cookie='xoxd-test; other=value'), dict(cookie='xoxd-test\nextra'), dict(extra='b')]:
                     with self.assertRaisesRegex(ValueError, 'expects JSON') as ctx:
                         save('lisa', session | invalid)
                     self.assertNotIn('xoxc-test', str(ctx.exception))
                 self.assertEqual(json.loads(path.read_text()), session)
+                up.assert_called_once()
                 compose.assert_called_once()
                 fen.atomic(folder / 'credentials/lisa', 'xoxp-original\n')
                 fen.atomic(folder / 'credentials/other', 'xoxp-other\n')
@@ -481,6 +483,11 @@ module['main']()
                 save('other', session | {'subdomain': 'other'})
                 self.assertEqual(fen.slack_workspaces(), ['lisa', 'other'])
                 self.assertIn('slack_user reads lisa, other', out.getvalue())
+                subdomain = '3' + 'a' * 62
+                save(subdomain, session | {'subdomain': subdomain})
+                self.assertEqual(fen.slack_workspaces(), [subdomain, 'lisa', 'other'])
+                with self.assertRaisesRegex(ValueError, 'Workspace names'):
+                    save(subdomain + 'a', session)
                 self.assertNotIn('xox', out.getvalue())
 
     def test_old_runs_reject_patch_before_sending_commands(self):

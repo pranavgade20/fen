@@ -15,9 +15,9 @@ function directory(t) {
   return dir;
 }
 
-function client(t) {
+function client(t, cookie = session.cookie) {
   const dir = directory(t);
-  writeFileSync(join(dir, 'example'), JSON.stringify(session), {mode: 0o600});
+  writeFileSync(join(dir, 'example'), JSON.stringify({...session, cookie}), {mode: 0o600});
   return loadSessions(dir).get('example');
 }
 
@@ -45,10 +45,63 @@ test('reads go straight to a workspace as a single multipart POST', async t => {
   });
 });
 
-test('rate limits, server errors and expired sessions never trigger a fallback', async t => {
+test('two-label workspace requests keep both labels in the Slack host', async t => {
+  const dir = directory(t);
+  const origins = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    origins.push(url);
+    return Response.json(page);
+  });
+  for (const subdomain of ['mats-research.enterprise', 'example.region-2']) {
+    const name = subdomain.split('.')[0];
+    writeFileSync(join(dir, name), JSON.stringify({...session, subdomain}), {mode: 0o600});
+    await loadSessions(dir).get(name).read(history);
+  }
+  assert.deepEqual(origins, ['https://mats-research.enterprise.slack.com/api/conversations.history',
+    'https://example.region-2.slack.com/api/conversations.history']);
+});
+
+test('session files reject invalid or extra host labels', t => {
+  const dir = directory(t);
+  for (const subdomain of ['.team', 'team.', 'team.-zone', 'team.zone-', 'team.zone.extra',
+    'team.' + 'a'.repeat(64), 'team.zone/other', 'team.zone@other']) {
+    writeFileSync(join(dir, 'team'), JSON.stringify({...session, subdomain}), {mode: 0o600});
+    assert.throws(() => loadSessions(dir), /Invalid Slack session/);
+  }
+});
+
+test('decoded and percent-encoded cookies produce the same request header', async t => {
+  const cookies = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => {
+    cookies.push(new Request(...args).headers.get('cookie'));
+    return Response.json(page);
+  });
+  for (const value of [session.cookie, 'xoxd-fake+/=', 'xoxd-fake%2B/=']) {
+    await client(t, value).read(history);
+  }
+  assert.deepEqual(cookies, Array(3).fill('d=' + session.cookie));
+});
+
+test('session errors identify the method and exact reason without leaking Slack response details', async t => {
+  const api = client(t);
+  for (const error of ['invalid_auth', 'not_authed', 'token_expired', 'token_revoked', 'account_inactive']) {
+    const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({
+      ok: false, error, detail: session.token, response_metadata: {messages: [session.cookie]},
+    }));
+    await assert.rejects(api.read('users.list'), e => {
+      assert.ok(e.message.includes(`users.list failed (${error})`));
+      assert.doesNotMatch(e.message, /xox/);
+      return true;
+    });
+    assert.equal(mock.mock.callCount(), 1);
+    mock.mock.restore();
+  }
+});
+
+test('rate limits and other Slack errors never trigger a fallback', async t => {
   const api = client(t);
   for (const [status, error, pattern] of [[503, '', /503/], [429, '', /rate limit/],
-    [200, 'invalid_auth', /Refresh/], [200, 'not_in_channel', /not_in_channel/]]) {
+    [200, session.token, /unknown_error/], [200, 'not_in_channel', /not_in_channel/]]) {
     const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({ok: false, error}, {status}));
     await assert.rejects(api.read(history), pattern);
     assert.equal(mock.mock.callCount(), 1);
@@ -90,6 +143,14 @@ test('only private Slack files get session credentials, with no redirects and a 
   await assert.rejects(api.download({url_private: url, size: 99}), /size mismatch/);
 });
 
+test('automatic workspace names can use the full Slack subdomain', t => {
+  const dir = directory(t);
+  const subdomain = '3' + 'a'.repeat(62);
+  writeFileSync(join(dir, subdomain), JSON.stringify({...session, subdomain}), {mode: 0o600});
+  writeFileSync(join(dir, subdomain + 'a'), 'ignored');
+  assert.deepEqual([...loadSessions(dir).keys()], [subdomain]);
+});
+
 test('each workspace uses its own session and no secret fields are enumerable', async t => {
   const dir = directory(t);
   writeFileSync(join(dir, 'one'), JSON.stringify(session), {mode: 0o600});
@@ -112,11 +173,22 @@ test('each workspace uses its own session and no secret fields are enumerable', 
     ['other.slack.com', 'd=xoxd-other', 'xoxc-other']]);
 });
 
+test('sessions without a usable cookie fail before making any requests', t => {
+  const dir = directory(t);
+  const fetch = t.mock.method(globalThis, 'fetch', assert.fail);
+  for (const cookie of [undefined, null, '', '...', 'xoxd-placeholder', 'xoxd-fake%2', 'xoxd-fake%ZZ']) {
+    writeFileSync(join(dir, 'example'), JSON.stringify({...session, cookie}), {mode: 0o600});
+    assert.throws(() => loadSessions(dir), e => /Invalid Slack session/.test(e.message) && !e.message.includes('xox'));
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('missing, malformed or public sessions fail without printing secrets', t => {
   const dir = directory(t);
   assert.throws(() => loadSessions(dir), /Configure a workspace/);
   const path = join(dir, 'test');
   for (const data of ['bad xoxc-fake', JSON.stringify({...session, subdomain: 'example.test/path'}),
+    JSON.stringify({...session, token: 'xoxc-placeholder'}),
     JSON.stringify({...session, cookie: 'xoxd-bad; other=value'}), JSON.stringify({...session, token: 'xoxp-test'})]) {
     writeFileSync(path, data, {mode: 0o600});
     assert.throws(() => loadSessions(dir), e => /Invalid Slack session/.test(e.message) && !e.message.includes('xox'));
