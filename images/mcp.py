@@ -29,7 +29,7 @@ SCHEDULE = {
     "Propose a task for an agent to run later, once or repeating. A person must approve it, so this call can wait "
     "up to an hour; if they decline or don't answer, nothing is scheduled. The later run may start without this "
     "conversation, so write prompt as complete instructions: what to do, where things are, what to report. "
-    "Give either at, or every with time and timezone.",
+    "Give either at, or every with time and timezone; add until or times to a repeating task that should stop.",
     "inputSchema": {"type": "object", "properties": {
         "prompt": {"type": "string", "description": "Self-contained instructions for the later run."},
         "at": {"type": "string", "description": "One run: ISO 8601 date-time with a UTC offset, e.g. 2026-12-22T15:00:00+00:00."},
@@ -37,7 +37,11 @@ SCHEDULE = {
         "time": {"type": "string", "description": "With every: local time as HH:MM, 24-hour."},
         "weekday": {"type": "string", "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
                     "description": "With every=weekly."},
-        "timezone": {"type": "string", "description": "With every: IANA time zone, e.g. Europe/London."}},
+        "timezone": {"type": "string", "description": "With every: IANA time zone, e.g. Europe/London."},
+        "until": {"type": "string", "description": "With every, optional: the last date to run, YYYY-MM-DD in timezone (inclusive). "
+                  "The task then ends by itself; without until or times it repeats until a person cancels it."},
+        "times": {"type": "integer", "minimum": 1, "maximum": 366,
+                  "description": "With every, optional, instead of until: how many runs in all, counting from the first."}},
         "required": ["prompt"], "additionalProperties": False}}
 MANAGER_TOOLS = [
     {'name': 'read', 'description': 'Read an agent terminal. Omit run_id to list agents for this operator.',

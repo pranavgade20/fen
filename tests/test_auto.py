@@ -175,6 +175,16 @@ class ScheduleToolTests(unittest.TestCase):
         # The host accepts exactly these fields from the container (approver_decision).
         self.assertFalse(set(seen["request"]) - {"tool_name", "tool_input", "mcp_server", "session_id", "cwd", "permission_mode"})
 
+    def test_a_repeating_task_can_say_when_it_ends(self):
+        bridge, _ = self.bridge({"ok": True, "result": {"behavior": "deny"}})
+        schema = bridge.handle({"method": "tools/list"})["tools"][-1]["inputSchema"]["properties"]
+        self.assertEqual(schema["until"]["type"], "string")
+        self.assertEqual((schema["times"]["type"], schema["times"]["minimum"], schema["times"]["maximum"]), ("integer", 1, 366))
+        saved = {"id": 8, "prompt": "Grade", "every": "daily", "time": "10:00", "timezone": "UTC", "last": "2026-12-28T10:00:00.000Z"}
+        bridge, seen = self.bridge({"ok": True, "result": {"behavior": "allow", "updatedInput": saved}})
+        self.call(bridge, prompt="Grade", every="daily", time="10:00", timezone="UTC", times=7)
+        self.assertEqual(seen["request"]["tool_input"], {"prompt": "Grade", "every": "daily", "time": "10:00", "timezone": "UTC", "times": 7})
+
     def test_denials_errors_and_approvers_without_scheduling_schedule_nothing(self):
         for reply, message in (({"ok": True, "result": {"behavior": "deny", "message": "Too often"}}, "Not scheduled: Too often"),
                                ({"ok": False, "error": "Approver unavailable: timed out"}, "Not scheduled: Approver unavailable"),
