@@ -8,3 +8,20 @@ node_modules/
 dist/
 .DS_Store
 *.tar.gz
+
+# Local installs, browser captures, credentials and agent output
+temp/
+tmp/
+*.har
+*.har.gz
+*.log
+*.jsonl
+.fen/
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+token.json
+oauth-client.json
+/version.json

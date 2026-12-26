@@ -5,3 +5,16 @@ state
 **/node_modules
 **/__pycache__
 **/dist
+**/temp
+**/tmp
+**/.fen
+**/*.har
+**/*.har.gz
+**/*.log
+**/*.jsonl
+**/.env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/token.json
+**/oauth-client.json

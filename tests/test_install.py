@@ -106,7 +106,8 @@ class InstallTests(unittest.TestCase):
 
     def test_source_copy_excludes_secrets_git_caches_and_symlinks(self):
         for name in (".git/config", ".env", "host.json", "state/secret", "node_modules/cache",
-                     "__pycache__/cache.pyc", "nested/.env"):
+                     "__pycache__/cache.pyc", "nested/.env", "temp/session.har", "trace.har",
+                     ".fen/mcp-output/private", ".env.local", "events.jsonl", "token.json", "tls.key"):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("do not install")

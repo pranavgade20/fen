@@ -20,7 +20,8 @@ INSTALL_ROOT = Path.home() / ".fen/app" if MACOS else Path("/opt/fen")
 DEFAULT_STATE = str(Path.home() / ".fen/state") if MACOS else "/var/lib/fen"
 PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
-            "node_modules", "dist", ".DS_Store"}
+            "node_modules", "dist", ".DS_Store", "temp", "tmp", ".fen", "token.json", "oauth-client.json"}
+EXCLUDED_SUFFIXES = (".pyc", ".tar.gz", ".har", ".har.gz", ".log", ".jsonl", ".pem", ".key", ".p12")
 SUBMODULES = ("vendor/gsuite-mcp", "vendor/missive-mcp")
 PACKAGES = ["docker.io", "docker-compose", "nftables", "openssl", "ca-certificates",
             "python3", "sudo", "git", "gh", "tmux", "screen", "openssh-client"]
@@ -65,7 +66,7 @@ def validate_source(path):
 
 
 def ignored(directory, names):
-    return [name for name in names if name in EXCLUDED or name.endswith((".pyc", ".tar.gz"))
+    return [name for name in names if name in EXCLUDED or name.startswith(".env.") or name.endswith(EXCLUDED_SUFFIXES)
             or (Path(directory) / name).is_symlink()]
 
 
