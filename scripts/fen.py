@@ -26,7 +26,10 @@ import sys
 import tempfile
 import threading
 import time
-import tomllib
+try:
+    import tomllib
+except ImportError:  # Python 3.9 and 3.10 on Linux
+    import tomli as tomllib
 import uuid
 from urllib.parse import urlsplit
 import urllib.request
@@ -36,6 +39,9 @@ SETTINGS = ROOT / "host.json"
 # On macOS, Fen runs as the logged-in user against Docker Desktop. There is no
 # root controller: the user already controls Docker Desktop's VM.
 MACOS = sys.platform == "darwin"
+if MACOS:
+    os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", os.defpath), str(Path.home() / ".docker/bin"),
+                                         "/Applications/Docker.app/Contents/Resources/bin"])
 STATE = Path.home() / ".fen/state" if MACOS else Path("/var/lib/fen")
 PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 OPERATOR_UID = os.getuid() if MACOS else 1000
@@ -43,7 +49,9 @@ ADMIN = "" if MACOS else "sudo "  # How to spell administrative commands in mess
 CFG = {}
 RUN_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}")
 MAX_INPUT = 1024 * 1024
-MCP_NAMES = ("playwright", "openaiDeveloperDocs", "airtable", "fireflies", "gmail", "missive", "slack", "slack_user")
+CATALOG = runpy.run_path(str(ROOT / "scripts/components.py"))
+INTEGRATIONS = CATALOG["INTEGRATIONS"]
+MCP_NAMES = tuple(INTEGRATIONS)
 # Every bot write tool, enabled or not, so turning a flag on in compose.yaml can't skip approval.
 SLACK_WRITE_TOOLS = ["post_message", "add_reaction", "add_reactions", "upload_file",
                      "create_channel", "set_channel_details", "invite_to_channel"]
@@ -67,7 +75,8 @@ SSH_ALIAS = re.compile(r"[a-z0-9][a-z0-9._-]{0,252}")
 SSH_HOST = re.compile(r"(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
 # On macOS this is Docker Desktop's socket inside its VM, not a host path.
 DOCKER_SOCKET = Path("/var/run/docker.sock")
-CA_BUNDLE = Path("/etc/ssl/cert.pem" if MACOS else "/etc/ssl/certs/ca-certificates.crt")
+CA_BUNDLE = next((p for p in map(Path, ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                                       "/etc/ssl/cert.pem")) if p.is_file()), Path("/etc/ssl/cert.pem"))
 # Apple's screen 4.00 predates the -Q query used to synchronize hardcopy/paste.
 BACKENDS = ("tmux",) if MACOS else ("tmux", "screen")
 MCP_CONFIG = runpy.run_path(str(ROOT / 'scripts/mcp_config.py'))
@@ -145,6 +154,8 @@ def select_capabilities(changes, current=None, allowed=None):
             if allowed is not None and name not in allowed and base not in allowed:
                 raise ValueError("Manager has not been granted " + base)
             if base not in available and not alias:
+                if base.startswith("mcp:") and base[4:] in INTEGRATIONS:
+                    require_component(base[4:])
                 raise ValueError(name + " is not configured on this host; configure its credentials first")
             selected.add(name)
         else:
@@ -190,7 +201,7 @@ def chown(path, uid):
     # Docker Desktop presents shared files as owned by the container user, so
     # macOS files stay owned by the operator, who is the only Fen account.
     if not MACOS:
-        os.chown(path, uid, uid)
+        os.chown(path, uid, CFG.get("gid", uid) if uid == OPERATOR_UID else uid)
 
 
 def process_start(pid):
@@ -469,7 +480,7 @@ def read_agent(run_id, lines=200):
                                       capture_output=True, text=True)
         else:
             with tempfile.TemporaryDirectory(prefix="fen-screen-") as tmp:
-                chown(tmp, 1000)
+                chown(tmp, OPERATOR_UID)
                 path = Path(tmp) / "output"
                 screen_command(name, "hardcopy", "-h", path)
                 # Read as the operator, too: never follow its paths as root.
@@ -506,8 +517,8 @@ def write_agent(run_id, text):
             with tempfile.TemporaryDirectory(prefix="fen-screen-") as tmp:
                 path = Path(tmp) / "input"
                 path.write_bytes(("\x1b[200~" + text + "\x1b[201~").encode())
-                chown(path, 1000)
-                chown(tmp, 1000)
+                chown(path, OPERATOR_UID)
+                chown(tmp, OPERATOR_UID)
                 screen_command(name, "readbuf", path)
                 screen_command(name, "paste", ".")
                 # The job may exit on submission, so do not query afterwards.
@@ -669,7 +680,7 @@ def management_server(record):
                 relay.close()
         return
     path = STATE / "runs" / record["run_id"] / "management" / "fen.sock"
-    with request_server(path, dispatch, uid=1000):
+    with request_server(path, dispatch, uid=OPERATOR_UID):
         yield
 
 
@@ -750,7 +761,7 @@ def approval_server(record):
             server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
             server.daemon_threads = True
             servers.append((server, path))
-            chown(path, 1000)
+            chown(path, OPERATOR_UID if path == paths[0] else 1000)
             path.chmod(0o600)
             threading.Thread(target=server.serve_forever, daemon=True).start()
         yield
@@ -1026,7 +1037,7 @@ def docker_relay(record):
         return VMRelay(record["run_id"], "docker", "docker.sock", "unix:" + str(DOCKER_SOCKET),
                        mounts=[f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"])
     Relay = runpy.run_path(str(ROOT / "scripts/socket_relay.py"))["Relay"]
-    return Relay(STATE / "runs" / record["run_id"] / "config/docker.sock", DOCKER_SOCKET)
+    return Relay(STATE / "runs" / record["run_id"] / "config/docker.sock", DOCKER_SOCKET, uid=OPERATOR_UID)
 
 
 def ssh_agent_keys(grants):
@@ -1060,7 +1071,7 @@ class SSHAgent:
                     raise RuntimeError("ssh-agent did not start")
                 time.sleep(0.05)
             Relay = runpy.run_path(str(ROOT / "scripts/socket_relay.py"))["Relay"]
-            self.relay = Relay(directory / "config/ssh-agent.sock", self.path)
+            self.relay = Relay(directory / "config/ssh-agent.sock", self.path, uid=OPERATOR_UID)
         except BaseException:
             self.close()
             raise
@@ -1262,7 +1273,7 @@ def capability_server(record, token=None, grants=None):
                             if path.exists() else None for path in paths}
                 try:
                     if credential is not None:
-                        atomic(directory / "config/github-token", credential + "\n", uid=1000)
+                        atomic(directory / "config/github-token", credential + "\n", uid=OPERATOR_UID)
                     else:
                         (directory / "config/github-token").unlink(missing_ok=True)
                     registry[record["run_id"]] = updated
@@ -1410,6 +1421,8 @@ def latest_cli_versions():
     """Build arguments naming the newest published agent CLIs; Compose's pinned defaults cover any lookup that fails."""
     env = {}
     for tool, package in AGENT_CLIS.items():
+        if not installed(tool):
+            continue
         try:
             with urllib.request.urlopen(f"https://registry.npmjs.org/{package}/latest", timeout=15) as response:
                 version = json.load(response)["version"]
@@ -1457,33 +1470,74 @@ def agent_term():
     return term if re.fullmatch(r"(tmux|screen|xterm)(-256color)?|linux|dumb", term) else "xterm-256color"
 
 
+def installed(name):
+    # Existing hosts predate component selection and have all integrations available.
+    return "components" not in CFG or name in CFG["components"]
+
+
+def require_component(name):
+    if not installed(name):
+        raise ValueError(f"{name} is not installed. Select it with fen update --select.")
+
+
+def build_services():
+    services = ["gateway", *[name for name in CATALOG["AGENTS"] if installed(name)]]
+    if MACOS:
+        services.append("vm")
+    for name, item in INTEGRATIONS.items():
+        if not installed(name) or "service" not in item:
+            continue
+        if name == "slack" and not CFG.get("slack_mcp_source"):
+            continue
+        services.append(item["service"])
+    return services
+
+
 def enabled_mcps():
-    names = ["playwright", "openaiDeveloperDocs"]
-    for name in ("airtable", "fireflies"):
-        if (STATE / "secrets" / (name + "-token")).is_file():
-            names.append(name)
-    if (STATE / "services/gmail/google/token.json").is_file():
-        names.append("gmail")
-    if (STATE / "services/missive/credentials/token").is_file():
-        names.append("missive")
-    if (STATE / "services/slack/credentials/token").is_file() and CFG.get("slack_mcp_source"):
-        names.append("slack")
-    if slack_workspaces():
-        names.append("slack_user")
+    names = []
+    for name, item in INTEGRATIONS.items():
+        if not installed(name):
+            continue
+        if "credential" in item and not (STATE / item["credential"]).is_file():
+            continue
+        if name == "slack" and not CFG.get("slack_mcp_source"):
+            continue
+        if name == "slack_user" and not slack_workspaces():
+            continue
+        names.append(name)
     return names
 
 
+def local_services():
+    return {name: item for name, item in INTEGRATIONS.items() if installed(name) and "address" in item}
+
+
+def integration_routes():
+    clients, routes = {}, {}
+    for name, item in local_services().items():
+        host = f"{CFG['prefix']}.{item['address']}"
+        clients[host] = {"name": name, "role": "service", "domains": item["domains"]}
+        route = {"host": host, "port": 8443, "scheme": "https", "path": "/mcp",
+                 "internal": True, "secret": item["service"] + "-mcp-key"}
+        # Write approvals remain mandatory regardless of the component selection.
+        if name == "gmail":
+            route["confirm_tools"] = ["drive_trash_file", "drive_trash_files"]
+        elif name == "slack":
+            route["confirm_tools"] = SLACK_WRITE_TOOLS
+        elif name == "slack_user":
+            clients[host].update(reads=SLACK_USER_READS, drafts=CFG.get("slack_user_drafts") is True,
+                                 uploads=CFG.get("slack_user_uploads") is True)
+        routes[name] = route
+    for name, item in INTEGRATIONS.items():
+        if installed(name) and "host" in item:
+            routes[name] = {"host": item["host"], "port": 443, "scheme": "https", "path": "/mcp"}
+            if "credential" in item:
+                routes[name]["secret"] = Path(item["credential"]).name
+    return clients, routes
+
+
 def render_registry():
-    prefix = CFG["prefix"]
-    clients = {
-        prefix + ".3": {"name": "gmail", "role": "service",
-                       "domains": ["googleapis.com", "accounts.google.com"]},
-        prefix + ".4": {"name": "missive", "role": "service", "domains": ["public.missiveapp.com"]},
-        prefix + ".6": {"name": "slack", "role": "service", "domains": ["slack.com"]},
-        prefix + ".7": {"name": "slack_user", "role": "service", "domains": ["slack.com"],
-                       "reads": SLACK_USER_READS, "drafts": CFG.get("slack_user_drafts") is True,
-                       "uploads": CFG.get("slack_user_uploads") is True},
-    }
+    clients, mcps = integration_routes()
     shared = False
     for record in load(STATE / "registry.json", {}).values():
         common = {k: record[k] for k in ("run_id", "tool")}
@@ -1519,24 +1573,8 @@ def render_registry():
     atomic(STATE / "config/gateway.json", {
         "clients": clients, "blocked_networks": CFG["blocked_networks"],
         "ssh_networks": [str(network) for network in ssh_networks()],
-        "mcps": {
-            # confirm_tools: the gateway asks the run's approver (Slack Allow/Deny) before forwarding.
-            "gmail": {"host": prefix + ".3", "port": 8443, "scheme": "https", "path": "/mcp",
-                      "internal": True, "secret": "gmail-mcp-key", "confirm_tools": ["drive_trash_file", "drive_trash_files"]},
-            "missive": {"host": prefix + ".4", "port": 8443, "scheme": "https", "path": "/mcp",
-                        "internal": True, "secret": "missive-mcp-key"},
-            "slack": {"host": prefix + ".6", "port": 8443, "scheme": "https", "path": "/mcp",
-                      "internal": True, "secret": "slack-mcp-key", "confirm_tools": SLACK_WRITE_TOOLS},
-            # Only the bot has tools that can send. The gateway also restricts user service egress.
-            "slack_user": {"host": prefix + ".7", "port": 8443, "scheme": "https", "path": "/mcp",
-                           "internal": True, "secret": "slack-user-mcp-key"},
-            "airtable": {"host": "mcp.airtable.com", "port": 443, "scheme": "https",
-                         "path": "/mcp", "secret": "airtable-token"},
-            "fireflies": {"host": "api.fireflies.ai", "port": 443, "scheme": "https",
-                          "path": "/mcp", "secret": "fireflies-token"},
-            "openaiDeveloperDocs": {"host": "developers.openai.com", "port": 443,
-                                    "scheme": "https", "path": "/mcp"},
-        }}, 0o644)
+        "mcps": mcps,
+    }, 0o644)
 
 
 def firewall_text():
@@ -1621,7 +1659,7 @@ Description=Fen container network isolation
 Before=docker.service
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/nft -f {STATE}/firewall.nft
+ExecStart={shutil.which("nft") or "/usr/sbin/nft"} -f "{STATE}/firewall.nft"
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
@@ -1666,7 +1704,8 @@ def prepare_ca():
     atomic(STATE / "trust/ca.pem", (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
     atomic(STATE / "trust/bundle.pem", CA_BUNDLE.read_text() +
            (ca / "mitmproxy-ca-cert.pem").read_text(), 0o644)
-    for name, num in (("gmail", 3), ("missive", 4), ("slack", 6), ("slack-user", 7)):
+    for item in local_services().values():
+        name, num = item["service"], item["address"]
         tls = private_dir("services/" + name + "/tls", 1000)
         valid = (tls / "server.crt").is_file() and subprocess.run(
             ["openssl", "x509", "-checkend", "2592000", "-noout", "-in", str(tls / "server.crt")],
@@ -1690,6 +1729,7 @@ def write_env():
     slack = f"FEN_SLACK_MCP={CFG['slack_mcp_source']}\n" if CFG.get("slack_mcp_source") else ""
     atomic(ROOT / ".env", f"FEN_STATE={STATE}\nFEN_PREFIX={CFG['prefix']}\n"
            f"FEN_EGRESS_PREFIX={CFG['egress_prefix']}\nFEN_HOME={CFG['home']}\n"
+           f"FEN_AGENT_UID={CFG.get('uid', 1000)}\nFEN_AGENT_GID={CFG.get('gid', 1000)}\n"
            f"FEN_SLACK_USER_DRAFTS={str(CFG.get('slack_user_drafts') is True).lower()}\n"
            f"FEN_SLACK_USER_UPLOADS={str(CFG.get('slack_user_uploads') is True).lower()}\n" + slack)
 
@@ -1699,8 +1739,8 @@ def init(args):
     user = pwd.getpwnam(args.user)
     if MACOS and user.pw_uid != os.getuid():
         raise ValueError("On macOS, install Fen as the user who will run it")
-    if not MACOS and user.pw_uid != 1000:
-        raise ValueError("This version expects the SSH/operator account to have UID 1000")
+    if not MACOS and (not user.pw_uid or not user.pw_gid):
+        raise ValueError("Choose a non-root operator with a non-root primary group")
     for network in args.blocked_network:
         if ipaddress.ip_network(network).version != 4:
             raise ValueError("blocked-network must be IPv4")
@@ -1709,7 +1749,6 @@ def init(args):
         if CFG["user"] != args.user or CFG["prefix"] != args.prefix or CFG["egress_prefix"] != args.egress_prefix:
             raise ValueError("Existing host settings differ; do not change live network/user identities")
         CFG["blocked_networks"] = sorted(set(CFG["blocked_networks"] + args.blocked_network))
-        atomic(SETTINGS, CFG)
     else:
         for p in (args.prefix, args.egress_prefix):
             net = ipaddress.ip_network(p + ".0/24")
@@ -1723,7 +1762,15 @@ def init(args):
         for network in CFG["blocked_networks"]:
             if ipaddress.ip_network(network).version != 4:
                 raise ValueError("blocked-network must be IPv4")
-        atomic(SETTINGS, CFG)
+    if not MACOS:
+        if CFG.get("uid", user.pw_uid) != user.pw_uid:
+            raise ValueError("The operator UID changed. Restore the original account before updating.")
+        CFG.update(uid=user.pw_uid, gid=user.pw_gid)
+    if args.components is not None:
+        CFG["components"] = CATALOG["parse_components"](args.components)
+    atomic(SETTINGS, CFG)
+    # The interactive launcher runs unprivileged and cannot read host.json.
+    atomic(ROOT / "components.json", CFG.get("components", list(CATALOG["COMPONENTS"])), 0o644)
     STATE = Path(CFG["state"])
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     STATE.chmod(0o700)
@@ -1734,14 +1781,12 @@ def init(args):
     private_dir("secrets", 1000)
     private_dir("secrets/agents", 1000)
     private_dir("events", 1000)
-    private_dir("services/gmail/google", 1000)
-    private_dir("services/missive/credentials", 1000)
-    private_dir("services/slack/credentials", 1000)
-    private_dir("services/slack-user/sessions", 1000)
     if not (STATE / "control/policy.json").exists():
         atomic(STATE / "control/policy.json", {"schema_version": 1, "blocked_runs": [], "blocked_hosts": []}, 0o644)
-    for service in ("gmail", "missive", "slack", "slack-user"):
-        path = STATE / "secrets" / (service + "-mcp-key")
+    for name, item in local_services().items():
+        folder = "services/slack-user/sessions" if name == "slack_user" else str(Path(item["credential"]).parent)
+        private_dir(folder, 1000)
+        path = STATE / "secrets" / (item["service"] + "-mcp-key")
         if not path.exists():
             atomic(path, secrets.token_hex(32) + "\n", uid=1000)
     write_env()
@@ -1838,7 +1883,7 @@ def open_directory(root, relative=Path(".")):
     finally:
         os.close(root_fd)
     try:
-        if os.fstat(fd).st_uid != 1000:
+        if os.fstat(fd).st_uid != OPERATOR_UID:
             raise ValueError("The workspace must be owned by the SSH user")
         yield fd
     finally:
@@ -2145,7 +2190,7 @@ def wait_healthy(name, timeout=90):
 
 def run_agent(args):
     uid = int(os.environ.get("SUDO_UID", "0"))
-    if not MACOS and uid not in (0, 1000):
+    if not MACOS and uid not in (0, OPERATOR_UID):
         raise ValueError("Run from the configured SSH account")
     account = getattr(args, "account", None)
     if account is not None:
@@ -2281,6 +2326,8 @@ def configure(name=None, value=None):
         else:
             print(f"{name} = {value}. New runs use it; running ones keep their setting.")
         return
+    if not name and "components" in CFG:
+        print("components = " + ", ".join(CFG["components"]) + "  # Change with fen update --select")
     for option in [name] if name else sorted([*OPTIONS, *TEXT_OPTIONS]):
         if option in TEXT_OPTIONS:
             print(f"{option} = {CFG.get(option, '')}  # {TEXT_OPTIONS[option]}")
@@ -2368,7 +2415,7 @@ def manage_slack_session(action, workspace):
 
         # The service caches all sessions in memory until it exits.
         names = slack_workspaces()
-        operation = "restart" if names else "stop"
+        operation = "restart" if names and installed("slack_user") else "stop"
         try:
             if action != "remove":
                 up()
@@ -2377,7 +2424,7 @@ def manage_slack_session(action, workspace):
             retry = shlex.join(compose_args(operation, "slack-user"))
             raise RuntimeError(f"{change} Failed to {operation} slack-user. Cached sessions may still be active. "
                                f"After fixing Docker, run {ADMIN}{retry}") from error
-        if not names:
+        if operation == "stop":
             print(f"{change} Stopped slack-user.")
         elif action == "remove":
             print(f"{change} Restarted slack-user with {', '.join(names)}.")
@@ -2387,19 +2434,18 @@ def manage_slack_session(action, workspace):
 
 def up():
     install_firewall()
-    services = ["gateway"]
-    mcps = enabled_mcps()
-    if "gmail" in mcps:
-        services.append("gmail")
-    if "missive" in mcps:
-        services.append("missive")
-    if "slack" in mcps:
-        services.append("slack")
-    if "slack_user" in mcps:
-        services.append("slack-user")
-    else:
-        # Compose otherwise leaves an old container running with its cached credentials.
-        compose("stop", "slack-user")
+    services, stopped = ["gateway"], []
+    enabled = enabled_mcps()
+    for name, item in INTEGRATIONS.items():
+        if "service" not in item or name == "playwright":
+            continue  # Browsers belong to individual runs.
+        if name in enabled:
+            services.append(item["service"])
+        elif not installed(name) or name == "slack_user":
+            stopped.append(item["service"])
+    if stopped:
+        # Do not leave a deselected service running with cached credentials.
+        compose("stop", *stopped)
     compose("up", "-d", "--wait", "--wait-timeout", "90", *services)
 
 
@@ -2457,7 +2503,7 @@ def preset_command(argv, check_run, commands):
 
 
 def main(argv=None):
-    global CFG, STATE
+    global CFG, STATE, OPERATOR_UID
     argv = sys.argv[1:] if argv is None else argv
     if MACOS and os.geteuid() == 0:
         raise ValueError("On macOS, run fen as your own user, without sudo")
@@ -2476,6 +2522,7 @@ def main(argv=None):
     sub.add_parser("mcp", help="Manage MCP definitions in ~/.fen/mcp.json")
     sub.add_parser("preset", help="Save fen run command lines as named presets in ~/.fen/presets.json; run one with fen NAME")
     p = sub.add_parser("init")
+    p.add_argument("--components")
     p.add_argument("--user", required=True)
     p.add_argument("--state", type=Path, default=STATE)
     p.add_argument("--prefix", default="172.30.90")
@@ -2483,7 +2530,10 @@ def main(argv=None):
     p.add_argument("--blocked-network", action="append", default=[])
     for name in ("build", "up", "status", "gc"):
         sub.add_parser(name)
-    sub.add_parser("update", help="Reinstall from the original install source and rebuild with the latest Claude Code and Codex")
+    p = sub.add_parser("update", help="Fetch the latest Fen from GitHub and rebuild selected components")
+    options = p.add_mutually_exclusive_group()
+    options.add_argument("--select", action="store_true", help="Change installed agents and integrations")
+    options.add_argument("--components", help="Comma-separated selection or all: " + ", ".join(CATALOG["COMPONENTS"]))
     settings = OPTIONS | TEXT_OPTIONS
     config_help = ["Host settings", *(f"  {name:<20} {settings[name]}" for name in sorted(settings))]
     if helpers:
@@ -2564,6 +2614,9 @@ def main(argv=None):
             # Extra arguments are fen run options, so they go before the saved agent and its arguments.
             return main(["run", *argv[1:], *saved])
     args = ap.parse_args(argv)
+    if (args.action in ("run", "manage") and (ROOT / "components.json").is_file()
+            and args.tool not in load(ROOT / "components.json")):
+        raise ValueError(f"{args.tool} is not installed. Select it with fen update --select.")
     dashboard_ui = args.action == "dashboard" and not args.stream
     if dashboard_ui and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("Dashboard requires an interactive terminal (use ssh -t for remote commands)")
@@ -2578,8 +2631,8 @@ def main(argv=None):
             # A root-owned multiplexer would expose a host root shell through
             # its command prompt. Even sudo fen runs it as the operator.
             user = pwd.getpwnam(cfg["user"])
-            if user.pw_uid != 1000:
-                raise ValueError("The configured SSH/operator account must have UID 1000")
+            if user.pw_uid != cfg.get("uid", 1000):
+                raise ValueError("The configured operator UID changed")
             return os.execvp("runuser", ["runuser", "-u", cfg["user"], "--", *controller_args(argv)])
         if dashboard_ui:
             dashboard = runpy.run_path(str(ROOT / "scripts/dashboard.py"))
@@ -2599,20 +2652,24 @@ def main(argv=None):
     if not CFG:
         raise ValueError("Initialize this host with ./install.sh first")
     STATE = Path(CFG["state"])
+    if not MACOS:
+        OPERATOR_UID = CFG.get("uid", 1000)
     if args.action == "dashboard":
         dashboard = runpy.run_path(str(ROOT / "scripts/dashboard.py"))
         dashboard["stream"](STATE, sys.stdout, sys.stdin)
     elif args.action == "update":
-        return command(PYTHON, "-I", ROOT / "scripts/install.py", "--update").returncode
+        flags = ["--select"] if args.select else []
+        if args.components is not None:
+            flags += ["--components", args.components]
+        return command(PYTHON, "-I", ROOT / "scripts/install.py", "--update", *flags).returncode
     elif args.action == "config":
         configure(args.name, args.value)
     elif args.action == "build":
-        profiles = ["*"] if CFG.get("slack_mcp_source") else ["google", "missive", "slack-user", "runs", "tools"]
-        compose(*(arg for profile in profiles for arg in ("--profile", profile)), "build",
-                env=os.environ | latest_cli_versions())
+        compose("build", *build_services(), env=os.environ | latest_cli_versions())
     elif args.action == "up":
         up()
     elif args.action in ("run", "manage"):
+        require_component(args.tool)
         return run_agent(args)
     elif args.action == "ls":
         records = agent_list()
@@ -2673,10 +2730,15 @@ def main(argv=None):
         print(ssh_key().with_suffix(".pub").read_text(), end="")
     elif args.action == "secret":
         if args.name == "slack-user-session":
+            if args.session_action not in ("remove", "list"):
+                require_component("slack_user")
             manage_slack_session(args.session_action, args.workspace)
             return 0
         if args.workspace is not None or args.session_action:
             raise ValueError("Only slack-user-session takes workspace arguments")
+        provider = args.name.removesuffix("-token")
+        if provider in INTEGRATIONS:
+            require_component(provider)
         if sys.stdin.isatty():
             raise ValueError("Pipe the credential over stdin; do not put credentials on the command line")
         value = sys.stdin.read().strip()
@@ -2690,6 +2752,7 @@ def main(argv=None):
         atomic(path, value + "\n", uid=1000)
         print(f"Credential saved. Use {ADMIN}fen up; new runs will receive this MCP.")
     elif args.action == "import-google":
+        require_component("gmail")
         for name in ("oauth-client.json", "token.json"):
             if name == "oauth-client.json" and not (args.directory / name).is_file():
                 continue

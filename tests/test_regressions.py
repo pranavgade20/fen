@@ -123,7 +123,7 @@ finally:
 
     @LINUX_ONLY
     def test_pre_registration_failure_releases_claimed_workspace(self):
-        args = argparse.Namespace(run_id=RUN, workspace_pin=RUN, workspace=None, action='run')
+        args = argparse.Namespace(run_id=RUN, workspace_pin=RUN, workspace=None, action='run', tool='claude')
         with patch.object(fen, 'claim_workspace', return_value=Path('/project')), \
                 patch.object(fen, 'command', side_effect=RuntimeError('firewall')), \
                 patch.object(fen, 'release_workspace') as release:

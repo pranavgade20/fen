@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install Fen on a dedicated Debian host or a Mac; remember the source for fen update."""
+"""Install Fen on Linux or macOS. Choose agents and integrations, then connect accounts."""
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -8,12 +8,17 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
+CATALOG = runpy.run_path(str(ROOT / "scripts/components.py"))
+GITHUB = {"kind": "git", "url": "https://github.com/pranavgade20/fen.git", "ref": "main"}
 # macOS installs per user and drives Docker Desktop without root.
 MACOS = sys.platform == "darwin"
 INSTALL_ROOT = Path.home() / ".fen/app" if MACOS else Path("/opt/fen")
@@ -22,9 +27,7 @@ PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
             "node_modules", "dist", ".DS_Store", "temp", "tmp", ".fen", "token.json", "oauth-client.json"}
 EXCLUDED_SUFFIXES = (".pyc", ".tar.gz", ".har", ".har.gz", ".log", ".jsonl", ".pem", ".key", ".p12")
-SUBMODULES = ("vendor/gsuite-mcp", "vendor/missive-mcp")
-PACKAGES = ["docker.io", "docker-compose", "nftables", "openssl", "ca-certificates",
-            "python3", "sudo", "git", "gh", "tmux", "screen", "openssh-client"]
+SUBMODULES = {item["source"]: name for name, item in CATALOG["INTEGRATIONS"].items() if "source" in item}
 
 
 def command(*args, **kwargs):
@@ -39,8 +42,8 @@ def read_settings():
 def source_for(args, settings):
     if args.update or (args.source is None and ROOT == INSTALL_ROOT):
         source = settings.get("source")
-        if not source:
-            raise ValueError("No install source recorded. Run ./install.sh from your Fen checkout once.")
+        if not source or (source["kind"] == "filesystem" and not source.get("local")):
+            return dict(GITHUB)
         return dict(source)
     value = args.source or str(ROOT)
     path = Path(value).expanduser()
@@ -50,19 +53,20 @@ def source_for(args, settings):
             raise ValueError(f"Choose a source outside the installed runtime at {INSTALL_ROOT}")
         if args.ref or ((path / "HEAD").is_file() and (path / "objects").is_dir()):
             return dict(kind="git", url=str(path), ref=args.ref)
-        return dict(kind="filesystem", path=str(path))
+        return dict(kind="filesystem", path=str(path), local=args.local)
     if ":" not in value:
         raise ValueError("Source directory does not exist: " + value)
     return dict(kind="git", url=value, ref=args.ref)
 
 
-def validate_source(path):
-    for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "compose.yaml"):
+def validate_source(path, selected=()):
+    for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "scripts/components.py",
+                 "integrations/catalog.json", "compose.yaml"):
         if not (path / name).is_file() or (path / name).is_symlink():
             raise ValueError(f"Not a Fen source directory: {path} (missing {name})")
-    for name in SUBMODULES:
-        if not (path / name / "package.json").is_file():
-            raise ValueError(f"Missing {name} in {path}; run git submodule update --init")
+    for name, component in SUBMODULES.items():
+        if component in selected and not (path / name / "package.json").is_file():
+            raise ValueError(f"Missing {name} in {path}; run git submodule update --init -- {name}")
 
 
 def ignored(directory, names):
@@ -70,48 +74,64 @@ def ignored(directory, names):
             or (Path(directory) / name).is_symlink()]
 
 
+def git_as_caller(*args, tmp=None, **kw):
+    prefix = []
+    env = dict(os.environ)
+    caller = os.environ.get("SUDO_USER")
+    if not MACOS and caller and caller != "root":
+        user = pwd.getpwnam(caller)
+        if tmp:
+            os.chown(tmp, user.pw_uid, user.pw_gid)
+        prefix = ["runuser", "-u", caller, "--"]
+        env["HOME"] = user.pw_dir
+    return command(*prefix, "git", *args, env=env, **kw)
+
+
+def prepare_source(path, selected):
+    validate_source(path)
+    missing = [name for name, key in SUBMODULES.items()
+               if key in selected and not (path / name / "package.json").is_file()]
+    if missing and (path / ".git").exists():
+        git_as_caller("-C", path, "submodule", "update", "--init", "--", *missing)
+    validate_source(path, selected)
+
+
 @contextmanager
-def fetch_source(source):
+def fetch_source(source, selected=()):
     if source.get("kind") == "filesystem":
         path = Path(source["path"])
         if not path.is_dir():
             raise ValueError(f"Install source is unavailable: {path}. Restore it or rerun ./install.sh from a new source.")
-        validate_source(path)
+        prepare_source(path, selected)
         # Deliberately include uncommitted files, without pulling or changing Git.
         yield path
     elif source.get("kind") == "git":
         with tempfile.TemporaryDirectory(prefix="fen-fetch-") as tmp:
-            prefix = []
-            env = dict(os.environ)
-            # Use the invoking administrator's Git/SSH credentials, not root's.
-            caller = os.environ.get("SUDO_USER")
-            if caller and caller != "root":
-                user = pwd.getpwnam(caller)
-                os.chown(tmp, user.pw_uid, user.pw_gid)
-                prefix = ["runuser", "-u", caller, "--"]
-                env["HOME"] = user.pw_dir
             path = Path(tmp) / "source"
             flags = ["--branch", source["ref"]] if source.get("ref") else []
             url = source["url"]
             if Path(url).is_absolute():
                 url = Path(url).as_uri()
-            command(*prefix, "git", "-c", "advice.detachedHead=false", "clone",
-                    "--depth", "1", "--single-branch", "--recurse-submodules", "--shallow-submodules", *flags, "--", url, path, env=env)
+            git_as_caller("-c", "advice.detachedHead=false", "clone",
+                          "--depth", "1", "--single-branch", *flags, "--", url, path, tmp=tmp)
             if not source.get("ref"):
-                source["ref"] = command(*prefix, "git", "-C", path, "symbolic-ref", "--short", "HEAD",
-                                        capture_output=True, text=True, env=env).stdout.strip()
-            validate_source(path)
+                source["ref"] = git_as_caller("-C", path, "symbolic-ref", "--short", "HEAD",
+                                             capture_output=True, text=True).stdout.strip()
+            prepare_source(path, selected)
             yield path
     else:
         raise ValueError("Unrecognized install source; rerun ./install.sh from your Fen checkout")
 
 
-def sync_source(source, settings):
+def sync_source(source, settings, selected=()):
     """Stage a complete snapshot before replacing installed source; keep host state."""
     protected = {"host.json", ".env", "state"}
     state = Path(settings.get("state", DEFAULT_STATE))
     def ignore(directory, names):
-        return ignored(directory, names) + [name for name in names if Path(directory) / name == state]
+        skip = ignored(directory, names) + [name for name in names if Path(directory) / name == state]
+        if Path(directory) == source / "vendor":
+            skip.extend(Path(name).name for name, key in SUBMODULES.items() if key not in selected)
+        return skip
 
     if state.is_relative_to(INSTALL_ROOT):
         relative = state.relative_to(INSTALL_ROOT)
@@ -121,7 +141,7 @@ def sync_source(source, settings):
     with tempfile.TemporaryDirectory(prefix=".fen-stage-", dir=INSTALL_ROOT.parent) as tmp:
         staged = Path(tmp) / "source"
         shutil.copytree(source, staged, ignore=ignore)
-        validate_source(staged)
+        validate_source(staged, selected)
         if protected.intersection(p.name for p in staged.iterdir()):
             raise ValueError("Source files overlap the configured runtime state directory")
         for directory, _, files in os.walk(staged):
@@ -157,6 +177,8 @@ def operator_name(requested, settings):
         return current
     if requested:
         return requested
+    if os.environ.get("SUDO_USER") not in (None, "", "root"):
+        return os.environ["SUDO_USER"]
     try:
         return pwd.getpwuid(1000).pw_name
     except KeyError:
@@ -188,26 +210,43 @@ def init_flags(args, settings, operator):
     return flags
 
 
+def selection(args, settings):
+    if args.components is not None:
+        return CATALOG["parse_components"](args.components)
+    if args.defaults:
+        return list(CATALOG["DEFAULTS"])
+    # Older installations built every integration, including those awaiting credentials.
+    initial = settings.get("components", list(CATALOG["COMPONENTS"]) if settings else CATALOG["DEFAULTS"])
+    if args.select or (not args.update and sys.stdin.isatty()):
+        if not sys.stdin.isatty():
+            raise ValueError("Use --components with a comma-separated list without a terminal")
+        return CATALOG["choose"](initial)
+    return CATALOG["validate"](initial)
+
+
 def install(args):
     settings = read_settings()
     source = source_for(args, settings)
     operator = operator_name(args.user, settings)
     flags = init_flags(args, settings, operator)
+    selected = selection(args, settings)
+    flags.extend(["--components", ",".join(selected)])
+    print("Selected: " + ", ".join(selected), flush=True)
     if source["kind"] == "filesystem":
         if not Path(source["path"]).is_dir():
             raise ValueError(f"Install source is unavailable: {source['path']}. Restore it or rerun ./install.sh from a new source.")
         validate_source(Path(source["path"]))
     if MACOS:
-        install_macos(source)
+        install_macos()
     else:
-        install_debian(operator)
+        install_linux(operator)
     print("Installing Fen from " + source.get("path", source.get("url", "")), flush=True)
-    with fetch_source(source) as path:
-        sync_source(path, settings | {"state": flags[flags.index("--state") + 1]})
+    with fetch_source(source, selected) as path:
+        sync_source(path, settings | {"state": flags[flags.index("--state") + 1]}, selected)
     controller = [PYTHON, "-I", INSTALL_ROOT / "scripts/fen.py"]
     command(*controller, "init", *flags)
     settings = read_settings()
-    settings["source"] = source
+    settings["source"] = GITHUB if source["kind"] == "filesystem" and not source["local"] else source
     # Record the source before building so a failed build can be retried with fen update.
     with tempfile.NamedTemporaryFile(mode="w", prefix=".host-", dir=INSTALL_ROOT, delete=False) as out:
         path = Path(out.name)
@@ -226,49 +265,171 @@ def install(args):
         bin_dir = Path.home() / ".local/bin"
         if str(bin_dir) not in os.environ.get("PATH", "").split(os.pathsep):
             print(f"Add {bin_dir} to your PATH, e.g. in ~/.zshrc: export PATH=\"$HOME/.local/bin:$PATH\"")
-        print("Ready. Run fen run codex from a project directory. Update with: fen update")
-        print("Docker Desktop must be running; after restarting it, run fen up.")
-        return
-    command("systemctl", "start", "fen.service")
-    print(f"Ready. Run fen run codex as {operator} from a project directory. Update with: fen update")
+        print("Docker Desktop must be running. After restarting it, run fen up.")
+    else:
+        command("systemctl", "start", "fen.service")
+    print(f"Ready. As {operator}, run fen run {selected[0]} from a project directory.")
+    print("Use fen update to refresh Fen or fen update --select to change components.")
+    for key in selected:
+        setup = CATALOG["INTEGRATIONS"].get(key, {}).get("setup")
+        if setup:
+            print(f"  {key} setup: {setup}")
+    if any(CATALOG["INTEGRATIONS"].get(key, {}).get("credential") for key in selected):
+        print("After adding credentials, run fen up to start the configured services.")
 
 
-def install_macos(source):
-    if shutil.which("docker") is None:
-        raise ValueError("Install Docker Desktop first: https://docs.docker.com/desktop/setup/install/mac-install/")
-    if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-        raise ValueError("Docker Desktop is not running; start it and rerun the installer")
-    if subprocess.run(["docker", "compose", "version"], stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL).returncode:
-        raise ValueError("Docker Compose v2 is unavailable; update Docker Desktop")
-    needed = ["openssl"] + (["git"] if source["kind"] == "git" else [])
-    missing = [name for name in needed if shutil.which(name) is None]
-    if shutil.which("tmux") is None:
-        missing.append("tmux")
-    if missing and shutil.which("brew"):
-        command("brew", "install", *missing)
+def available(*args):
+    return subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def check_docker():
+    if not shutil.which("docker") or not available("docker", "compose", "version"):
+        raise ValueError("Install Docker Engine with the Compose v2 plugin, then retry")
+    if not available("docker", "buildx", "version"):
+        raise ValueError("Install the Docker Buildx plugin for multi-context builds, then retry")
+
+
+def install_macos():
+    # Desktop can put its CLI in the user's home instead of /usr/local/bin.
+    os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", os.defpath), str(Path.home() / ".docker/bin"),
+                                         "/Applications/Docker.app/Contents/Resources/bin"])
+    brew = shutil.which("brew")
+    missing = [name for name in ("openssl", "git", "tmux") if not shutil.which(name)]
+    if missing and brew:
+        command(brew, "install", *missing)
     elif missing:
-        raise ValueError("Install " + ", ".join(missing) + " (for example with Homebrew) and rerun the installer")
+        raise ValueError("Install " + ", ".join(missing) + " with Homebrew and retry")
+    if not shutil.which("docker") and not Path("/Applications/Docker.app").exists():
+        if not brew:
+            raise ValueError("Install Docker Desktop first: https://docs.docker.com/desktop/setup/install/mac-install/")
+        command(brew, "install", "--cask", "docker-desktop")
+    if not shutil.which("docker") or not available("docker", "info"):
+        print("Starting Docker Desktop. Complete its first-run setup if prompted.", flush=True)
+        command("open", "-a", "Docker")
+        deadline = time.monotonic() + 180
+        while not shutil.which("docker") or not available("docker", "info"):
+            if time.monotonic() > deadline:
+                raise ValueError("Start Docker Desktop and enable its command line tools, then retry")
+            time.sleep(2)
+    check_docker()
 
 
-def install_debian(operator):
-    command("apt-get", "update", "-qq")
-    command("apt-get", "install", "-y", *PACKAGES,
-            env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+def apt_candidate(*names):
+    for name in names:
+        policy = command("apt-cache", "policy", name, capture_output=True, text=True,
+                         env={**os.environ, "LC_ALL": "C"}).stdout
+        for line in policy.splitlines():
+            if line.strip().startswith("Candidate:"):
+                version = line.split()[-1].split(":")[-1]
+                if version != "(none)" and not (name == "docker-compose" and version.startswith("1.")):
+                    return name
+    return None
+
+
+def docker_apt_packages(docker, compose, buildx):
+    packages = []
+    if not docker:
+        packages.append(apt_candidate("docker-ce", "docker.io"))
+    if not compose:
+        packages.append(apt_candidate("docker-compose-plugin", "docker-compose-v2", "docker-compose"))
+    if not buildx:
+        packages.append(apt_candidate("docker-buildx-plugin", "docker-buildx"))
+    if None not in packages:
+        return packages
+    # Debian 12 only ships Compose v1. Use Docker's signed repository on
+    # fresh machines. Never switch an existing engine to a different vendor.
+    info = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
+                if "=" in line and not line.startswith("#"))
+    distro, codename = (info.get(k, "").strip('"') for k in ("ID", "VERSION_CODENAME"))
+    key = Path("/etc/apt/keyrings/fen-docker.asc")
+    repo = Path("/etc/apt/sources.list.d/fen-docker.sources")
+    if (docker or distro not in ("debian", "ubuntu") or not re.fullmatch("[a-z0-9-]+", codename)
+            or repo.exists() or key.exists()):
+        raise ValueError("Install Docker Engine with Compose v2 and Buildx, then retry")
+    url = "https://download.docker.com/linux/" + distro
+    print("Adding Docker's signed apt repository for Compose and Buildx.", flush=True)
+    command("apt-get", "install", "--no-remove", "-y", "ca-certificates", "curl")
+    signing_key = command("curl", "-fsSL", url + "/gpg", capture_output=True).stdout
+    arch = command("dpkg", "--print-architecture", capture_output=True, text=True).stdout.strip()
+    if not key.parent.exists():
+        key.parent.mkdir()
+        key.parent.chmod(0o755)
+    try:
+        key.write_bytes(signing_key)
+        key.chmod(0o644)
+        repo.write_text(f"Types: deb\nURIs: {url}\nSuites: {codename}\nComponents: stable\n"
+                        f"Architectures: {arch}\nSigned-By: {key}\n")
+        repo.chmod(0o644)
+        command("apt-get", "update", "-qq", "--error-on=any")
+    except (OSError, subprocess.CalledProcessError):
+        repo.unlink(missing_ok=True)
+        key.unlink(missing_ok=True)
+        raise
+    return ["docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin", "docker-buildx-plugin"]
+
+
+def install_linux(operator):
+    if not Path("/run/systemd/system").is_dir():
+        raise ValueError("Fen requires a Linux host running systemd or a Mac with Docker Desktop")
+    docker = bool(shutil.which("docker"))
+    compose = docker and available("docker", "compose", "version")
+    buildx = docker and available("docker", "buildx", "version")
+    common = ["nftables", "openssl", "ca-certificates", "sudo", "git", "tmux", "util-linux"]
+    if shutil.which("apt-get"):
+        command("apt-get", "update", "-qq")
+        packages = [*common, "openssh-client", "screen", "gh"]
+        if sys.version_info < (3, 11):
+            packages.append("python3-tomli")
+        packages.extend(docker_apt_packages(docker, compose, buildx))
+        command("apt-get", "install", "--no-remove", "-y", *packages,
+                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+    elif shutil.which("dnf"):
+        packages = [*common, "openssh-clients", "gh"]
+        if sys.version_info < (3, 11):
+            packages.append("python3-tomli")
+        if not docker:
+            packages.append("moby-engine")
+        if not compose:
+            packages.append("docker-compose")
+        if not buildx:
+            packages.append("docker-buildx")
+        command("dnf", "install", "-y", *packages)
+    elif shutil.which("pacman"):
+        packages = [*common, "openssh", "github-cli"]
+        if not docker:
+            packages.append("docker")
+        if not compose:
+            packages.append("docker-compose")
+        if not buildx:
+            packages.append("docker-buildx")
+        command("pacman", "-S", "--needed", "--noconfirm", *packages)
+    else:
+        missing = [tool for tool in ("nft", "openssl", "sudo", "git", "tmux", "runuser", "ssh-agent", "visudo")
+                   if not shutil.which(tool)]
+        if missing:
+            raise ValueError("Install these dependencies and retry: " + ", ".join(missing))
+    check_docker()
     try:
         user = pwd.getpwnam(operator)
     except KeyError:
-        command("useradd", "--create-home", "--uid", "1000", "--shell", "/bin/bash", operator)
+        command("useradd", "--create-home", "--shell", "/bin/bash", "--", operator)
         user = pwd.getpwnam(operator)
-    if user.pw_uid != 1000:
-        raise ValueError("Choose the operator account with UID 1000")
+    if user.pw_uid == 0 or user.pw_gid == 0:
+        raise ValueError("Choose a non-root operator with a non-root primary group")
 
 
 def main(argv=None):
+    if sys.version_info < (3, 9):
+        raise ValueError("Fen requires Python 3.9 or newer")
     parser = argparse.ArgumentParser(prog="install.sh", description=__doc__)
-    parser.add_argument("source", nargs="?", help="Filesystem directory or Git URL (default: this checkout)")
+    parser.add_argument("source", nargs="?", help="Directory or Git URL (default: this checkout, then updates from GitHub main)")
     parser.add_argument("--ref", help="Git branch or tag to install and follow")
-    parser.add_argument("--user", help="Operator account (default: existing UID 1000 account, otherwise agent)")
+    parser.add_argument("--local", action="store_true", help="Developer mode: update from this directory, including uncommitted files")
+    parser.add_argument("--user", help="Linux operator (default: invoking user, then UID 1000 or agent)")
+    choices = parser.add_mutually_exclusive_group()
+    choices.add_argument("--components", help="Comma-separated selection or all: " + ", ".join(CATALOG["COMPONENTS"]))
+    choices.add_argument("--defaults", action="store_true", help="Use defaults without prompting: " + ", ".join(CATALOG["DEFAULTS"]))
+    choices.add_argument("--select", action="store_true", help="Open the component checklist, even during updates")
     parser.add_argument("--state", help=f"Private runtime directory (default: {DEFAULT_STATE})")
     parser.add_argument("--prefix", help="Internal network prefix (default: 172.30.90)")
     parser.add_argument("--egress-prefix", help="Egress network prefix (default: 172.30.91)")
@@ -279,6 +440,8 @@ def main(argv=None):
         parser.error("An update uses the recorded source; rerun install.sh to change it")
     if args.ref and args.source is None:
         parser.error("--ref requires a Git source")
+    if args.local and (args.update or args.ref or (args.source and not Path(args.source).expanduser().is_dir())):
+        parser.error("--local requires a filesystem installation")
     if MACOS and os.geteuid() == 0:
         raise ValueError("On macOS, run the installer as your own user, without sudo")
     if os.geteuid() != 0 and not MACOS:

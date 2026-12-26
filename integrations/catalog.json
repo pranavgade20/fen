@@ -1,0 +1,66 @@
+{
+  "playwright": {
+    "label": "Playwright browser",
+    "service": "browser",
+    "default": true
+  },
+  "openaiDeveloperDocs": {
+    "label": "OpenAI developer docs",
+    "default": true,
+    "host": "developers.openai.com"
+  },
+  "slack_user": {
+    "label": "Slack as you (web session, explicit per-run grant)",
+    "service": "slack-user",
+    "setup": "fen config slack_user --login",
+    "address": 7,
+    "domains": [
+      "slack.com"
+    ]
+  },
+  "slack": {
+    "label": "Slack bot (requires a separate slack-mcp checkout)",
+    "service": "slack",
+    "credential": "services/slack/credentials/token",
+    "setup": "fen config slack_mcp_source /path/to/slack-mcp, then fen build and fen secret slack-token < /path/to/token",
+    "address": 6,
+    "domains": [
+      "slack.com"
+    ]
+  },
+  "gmail": {
+    "label": "Google Workspace (Gmail, Drive, Docs and more)",
+    "service": "gmail",
+    "source": "vendor/gsuite-mcp",
+    "credential": "services/gmail/google/token.json",
+    "setup": "fen import-google /path/to/google",
+    "address": 3,
+    "domains": [
+      "googleapis.com",
+      "accounts.google.com"
+    ]
+  },
+  "missive": {
+    "label": "Missive",
+    "service": "missive",
+    "source": "vendor/missive-mcp",
+    "credential": "services/missive/credentials/token",
+    "setup": "fen secret missive-token < /path/to/token",
+    "address": 4,
+    "domains": [
+      "public.missiveapp.com"
+    ]
+  },
+  "airtable": {
+    "label": "Airtable",
+    "credential": "secrets/airtable-token",
+    "setup": "fen secret airtable-token < /path/to/token",
+    "host": "mcp.airtable.com"
+  },
+  "fireflies": {
+    "label": "Fireflies",
+    "credential": "secrets/fireflies-token",
+    "setup": "fen secret fireflies-token < /path/to/token",
+    "host": "api.fireflies.ai"
+  }
+}

@@ -112,7 +112,7 @@ The stable `fen` MCP discovery/call bridge reads the current grant list on every
 call, allowing live additions in clients that cache native tool catalogs.
 
 The optional Docker socket is a per-run relay in the read-only config mount,
-owned by UID 1000 with mode 0600. Dropping Docker closes the listener and every
+owned by the agent UID with mode 0600. Dropping Docker closes the listener and every
 existing relay connection. The optional GitHub token is a separate mode-0600
 file, never part of registry records, Docker environment variables, or command
 arguments. The `gh` wrapper reads it for each invocation; the Git credential
@@ -126,7 +126,7 @@ which keeps ports added while Fen is running until the next firewall reload.
 The run's own `ssh-agent` runs on the host (in a helper container inside
 Docker Desktop's VM on macOS), holding Fen's key and the private keys the
 grants' configuration names. Keys are read on the host and loaded over stdin;
-the agent is served through a relay at `ssh-agent.sock`, owned by UID 1000 with
+the agent is served through a relay at `ssh-agent.sock`, owned by the agent UID with
 mode 0600. The run's config mount holds only public keys, a generated
 `ssh_config` with each grant's `Host` block, and a `known_hosts` with granted
 hosts' pinned keys. Dropping the last `ssh:` grant stops the agent and relay;

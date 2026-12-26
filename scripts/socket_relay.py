@@ -10,7 +10,7 @@ import threading
 
 
 class Relay:
-    def __init__(self, path, upstream, preamble=b""):
+    def __init__(self, path, upstream, preamble=b"", uid=1000):
         # upstream is a Unix socket path or a (host, port) TCP address. The
         # preamble is sent upstream before any client bytes, e.g. a token.
         self.path, self.preamble = Path(path), preamble
@@ -57,7 +57,7 @@ class Relay:
         try:
             # chmod first: a helper container cannot modify a file it gave away.
             self.path.chmod(0o600)
-            os.chown(self.path, 1000, 1000)
+            os.chown(self.path, uid, uid)
             self.thread = threading.Thread(target=self.server.serve_forever,
                                            kwargs={"poll_interval": 0.05}, daemon=True)
             self.thread.start()

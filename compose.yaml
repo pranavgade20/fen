@@ -40,8 +40,12 @@ x-restricted: &restricted
 
 # Agents can administer their disposable filesystem, including apt installs.
 # Network administration, raw sockets, mounting and host devices stay unavailable.
+x-agent-build: &agent-build
+  FEN_AGENT_UID: ${FEN_AGENT_UID:-1000}
+  FEN_AGENT_GID: ${FEN_AGENT_GID:-1000}
 x-agent: &agent
   <<: *restricted
+  user: "${FEN_AGENT_UID:-1000}:${FEN_AGENT_GID:-1000}"
   read_only: false
   security_opt: []
   cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, FSETID, SETGID, SETUID, SETFCAP, SYS_CHROOT, KILL, NET_BIND_SERVICE, AUDIT_WRITE]
@@ -208,7 +212,7 @@ services:
       context: ./images
       dockerfile: agent.Dockerfile
       # fen build sets FEN_CODEX_VERSION to the latest release; the default applies when npm is unreachable.
-      args: {AGENT: codex, CLI_VERSION: "${FEN_CODEX_VERSION:-0.177.3}"}
+      args: {<<: *agent-build, AGENT: codex, CLI_VERSION: "${FEN_CODEX_VERSION:-0.177.3}"}
     networks:
       mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
     environment:
@@ -249,7 +253,7 @@ services:
     build:
       context: ./images
       dockerfile: agent.Dockerfile
-      args: {AGENT: claude, CLI_VERSION: "${FEN_CLAUDE_VERSION:-2.1.346}"}
+      args: {<<: *agent-build, AGENT: claude, CLI_VERSION: "${FEN_CLAUDE_VERSION:-2.1.346}"}
     networks:
       mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
     environment:
@@ -296,6 +300,7 @@ services:
       context: ./images
       dockerfile: agent.Dockerfile
       args:
+        <<: *agent-build
         AGENT: antigravity
         CLI_VERSION: "1.5.22"
         AGY_URL_AMD64: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/linux-x64/cli_linux_x64.tar.gz

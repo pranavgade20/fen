@@ -1,6 +1,21 @@
 # Fen
 
-Disposable Claude Code, Codex and Antigravity CLI containers, with one browser per run and a single audited HTTP(S) gateway. This repository contains the Compose project, images, gateway, firewall, launcher, MCP source, deployment scripts, and tests. It does not depend on sibling checkouts.
+Disposable Claude Code, Codex and Antigravity CLI containers, with an optional browser per run and a shared, audited HTTP(S) gateway.
+
+## Quick start
+
+On [Linux or macOS](#install-and-update), run this as your usual user.
+
+```sh
+git clone https://github.com/pranavgade20/fen.git && bash fen/install.sh
+```
+
+Use **↑/↓** to move, **Space** to check or uncheck agents and integrations,
+and **Enter** to install. Press **Q** to cancel. The gateway and firewall are
+always included. You can change your choices later with `fen update --select`.
+
+From a project directory, start one of the agents you selected. Use your own
+[agent account](#install-and-update) to sign in.
 
 ```sh
 cd ~/projects/my-project
@@ -9,7 +24,7 @@ fen run claude
 fen run antigravity
 ```
 
-Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser, and removes both containers on exit. The browser runs only while the run holds `mcp:playwright`; `fen run -d mcp:playwright` starts no browser, and `fen patch` starts or removes it live. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
+Each invocation runs `docker compose run --rm`, mounts the current directory at `/workspace`, starts its own Playwright MCP browser if enabled, and removes the run containers on exit. The browser runs only while the run holds `mcp:playwright`; `fen run -d mcp:playwright` starts no browser, and `fen patch` starts or removes it live. Login state persists in the directories below. Runs share the same CLI account; they do not share browser sessions.
 
 Interactive runs start in a named **tmux** session, falling back to **screen**
 when tmux is unavailable. Disconnecting SSH or detaching leaves the agent and
@@ -122,9 +137,9 @@ current set, while `run` and `manage` start from the default set.
 
 * `mcp:NAME`: enable or disable a configured MCP. Built-in names are `playwright`,
   `openaiDeveloperDocs`, `gmail`, `missive`, `slack`, `slack_user`, `airtable`, and `fireflies`.
-  Credential-backed MCPs must be configured on the host first. The default
-  includes Playwright, OpenAI developer docs, and every MCP with configured
-  credentials except `slack_user`, which must always be added explicitly. Adding an MCP does not provision credentials or start services;
+  Select integrations at install time or with `fen update --select`. New runs
+  include the selected integrations once configured, except `slack_user`,
+  which must always be added explicitly. Adding an MCP does not provision credentials or start services;
   use `sudo fen up` after configuring a new service.
 * `mcp:NAME_N`, for N from 1 to 9: another copy of a granted MCP, listed to
   the agent as `NAME_N`. Each `playwright_N` gets its own browser, with its own
@@ -358,62 +373,70 @@ account for those files.
 
 The UI runs as the operator and receives a read-only stream from a narrowly
 authorized collector; it needs no Docker socket or credentials. Use an
-interactive terminal (`ssh -t` for a remote command). Run `fen update` after
-updating the source to install the dashboard and its collector permission.
+interactive terminal (`ssh -t` for a remote command). Run `fen update` to refresh
+the dashboard and its collector permission.
 
 ## Install and update
 
-Use a dedicated **Debian 13** machine or VM with sudo access (root also works),
-or a Mac with Docker Desktop (see [macOS](#macos)). Allow roughly 8 GB for images/builds and 6 GB RAM per busy agent/browser pair. The 64-run address pool is an upper bound, not a capacity recommendation.
+Allow roughly 8 GB for images and builds and 6 GB RAM per busy agent/browser pair.
+The installer builds locally. Review it before running it on a trusted host.
 
-From your source directory on that host:
-
-```sh
-git clone --recurse-submodules https://github.com/pranavgade20/fen.git ~/projects/fen
-cd ~/projects/fen
-./install.sh
-```
-
-The Google and Missive MCPs are submodules in `vendor/` ([gsuite-mcp](https://github.com/pranavgade20/gsuite-mcp), [missive-mcp](https://github.com/pranavgade20/missive-mcp)). Fen includes the Slack user MCP. Only the [Slack bot](#mcps) requires a separate slack-mcp checkout on the host. In an existing clone, run `git submodule update --init` after pulling.
-
-The installer requests sudo automatically, installs host dependencies, copies
-the source into `/opt/fen`, builds the images, generates the host CA and service
-credentials, and starts the gateway. Private runtime state lives at `/var/lib/fen`.
-The existing UID 1000 account becomes the operator; if there is none, the
-installer creates `agent`. Use `--user NAME` to choose the UID 1000 account.
-New accounts need your SSH public key or can be entered with `sudo -iu agent`.
-
-After editing the source, update from any directory:
+* **Linux** needs a systemd host with nftables and sudo access. Debian 13 is
+  the baseline. The installer uses apt, dnf or pacman to install dependencies.
+  On fresh Debian or Ubuntu hosts without suitable Compose and Buildx packages,
+  it adds Docker's signed apt repository. If you already run Docker, make sure
+  Compose v2 and Buildx are available. Fen installs into `/opt/fen` and keeps
+  private state in `/var/lib/fen`.
+  Your account becomes the operator. Use `--user NAME` to choose another
+  non-root account. When run directly as root, the installer uses the UID 1000
+  account if present or creates `agent`.
+* **[macOS](#macos)** uses Docker Desktop and runs as your own user. Install
+  Homebrew first or provide Python 3.11+, Git, OpenSSL, tmux and Docker Desktop.
+  Finish Docker Desktop's first-run setup if prompted.
 
 ```sh
-fen update
+git clone https://github.com/pranavgade20/fen.git && bash fen/install.sh
 ```
 
-Fen remembers the original source in `/opt/fen/host.json`. A filesystem install
-updates from that exact directory, including uncommitted changes and new files;
-it does not pull Git. Files removed from the source are removed from the installed
-copy. Host settings, credentials, logs and login state are preserved. Editing
-the source takes effect when you run `fen update`. Each update (and `fen build`)
-also installs the newest published Claude Code and Codex in the agent images;
-if npm cannot be reached, the versions pinned in `compose.yaml` are used.
-
-To install from a Git repository instead, pass its URL:
+The checklist initially selects all agents, Playwright and OpenAI developer
+docs. In basic terminals, type numbers separated by spaces to toggle items,
+then press Enter on a blank line. With no terminal, a fresh install uses the
+defaults. For a scripted install, choose one of these commands from the checkout.
 
 ```sh
-./install.sh https://your-git-host/team/fen.git
-# Or select a branch/tag:
-./install.sh git@your-git-host:team/fen.git --ref main
+bash install.sh --defaults
+bash install.sh --components codex,playwright,slack_user
+bash install.sh --help        # List all component names and host options
 ```
 
-`fen update` fetches that repository and the recorded branch/tag, then rebuilds
-and refreshes services. A local bare Git repository is also accepted. Git uses
-the invoking administrator's Git/SSH credentials. There is no need to set up a
-separate repository on the server. Rerun `install.sh` to change the source or to
-register a source for an installation made with the old bootstrap script.
+Select at least one agent. Fen fetches the Google Workspace (`gmail`) and
+Missive submodules only when selected. A recursive clone also works. Fen
+includes the Slack user integration. The Slack bot requires a separate
+`slack-mcp` checkout. The installer prints [setup instructions](#mcps) for the
+integrations you choose. Selecting an integration does not sign you in.
 
-Both installation and updates require administrative sudo access. Existing
-agents keep their images until they exit; new runs use the rebuilt images.
-Refreshing the shared gateway can briefly interrupt active connections.
+From any directory on the host, use the following commands.
+
+```sh
+fen config                       # Show saved choices and host settings
+fen update                       # Keep the current selection
+fen update --select              # Reopen the checklist
+fen update --components codex,playwright,gmail  # Replace the entire selection
+```
+
+The initial install uses your checkout. By default, `fen update` fetches the
+latest `main` from [GitHub](https://github.com/pranavgade20/fen) in a temporary
+directory, rebuilds the selected images and refreshes services. Your checkout,
+host settings, credentials, logs and login state stay in place. Deselecting an
+integration stops its shared service and keeps saved credentials. Existing
+agents keep their images until they exit. Refreshing the gateway can briefly
+interrupt connections. Linux requires administrative sudo access for updates.
+
+For an older installation, rerun `bash fen/install.sh` from a fresh clone once.
+For local development, use `bash install.sh --local` inside your checkout to
+include uncommitted changes on future updates. To follow a fork or pin a tag,
+use `bash install.sh GIT_URL --ref BRANCH_OR_TAG`. See the
+[development guide](docs/development.md) for details.
 
 For a VM behind a hypervisor, block the hypervisor's public IP as well as any
 additional host public IPs with `./install.sh --blocked-network ADDRESS/32`.
@@ -476,8 +499,8 @@ sudo apt-get install -y jq
 sudo bash
 ```
 
-The CLI starts as UID 1000 for native Claude/Codex compatibility and normal
-project-file ownership. `sudo` grants root inside the container without a
+On Linux the CLI runs with the operator's UID and primary GID so project
+files keep their normal ownership. Docker Desktop uses UID 1000 inside its VM. `sudo` grants root inside the container without a
 password. Proxy settings and certificate trust are preserved for root commands;
 APT also has explicit proxy configuration.
 
@@ -493,14 +516,8 @@ without personal tmux/screen configuration.
 ## macOS
 
 Fen also runs on a Mac with [Docker Desktop](https://docs.docker.com/desktop/setup/install/mac-install/)
-(tested with Docker Desktop 4.95 on Apple silicon). Start Docker Desktop, then
-from your checkout:
-
-```sh
-./install.sh
-```
-
-The commands are the same, with these differences:
+(tested with Docker Desktop 4.95 on Apple silicon). Follow the
+[quick start](#quick-start) as your regular user. These details differ on macOS.
 
 * **No sudo.** Fen runs entirely as your macOS user, who already controls
   Docker Desktop. Run `fen up`, `fen gc`, `fen secret ...` etc. without `sudo`;
@@ -508,8 +525,8 @@ The commands are the same, with these differences:
 * **Paths.** The installed runtime is `~/.fen/app`, private state is
   `~/.fen/state`, and the launcher is `~/.local/bin/fen` (add it to `PATH`).
   Login directories are in your home directory as on Linux.
-* **Dependencies.** The installer checks for Docker Desktop and Compose, and
-  uses Homebrew to install tmux (and OpenSSL or Git if missing). macOS's bundled
+* **Dependencies.** The installer uses Homebrew for missing dependencies, including
+  Python, Docker Desktop and tmux, and starts Docker Desktop if needed. macOS's bundled
   screen 4.00 is too old, so resumable sessions require tmux.
 * **Firewall.** Containers run inside Docker Desktop's Linux VM, so Fen loads
   the same nftables rules into that VM via a privileged helper container
@@ -604,7 +621,10 @@ The following integrations are included:
 | `airtable` | Remote MCP; token injected by gateway |
 | `fireflies` | Remote MCP; token injected by gateway |
 
-Playwright and OpenAI docs work without additional credentials. Enable the others using your existing account credentials. Transfer credentials directly to the host, outside the repo, and run:
+Choose integrations at install time or with `fen update --select`.
+Playwright and OpenAI docs need no credentials. For the other integrations,
+transfer credentials directly to the host, outside the repo. Run the relevant
+commands below, omitting `sudo` on macOS.
 
 ```sh
 # Directory contains token.json and, optionally, oauth-client.json.
@@ -614,6 +634,7 @@ sudo fen import-google /secure/path/google
 sudo fen secret missive-token < /secure/path/missive-token
 # Optional Slack bot
 sudo fen config slack_mcp_source /path/to/slack-mcp
+sudo fen build
 sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
 sudo fen secret airtable-token < /secure/path/airtable-token
 sudo fen secret fireflies-token < /secure/path/fireflies-token
@@ -637,7 +658,7 @@ fen run -a mcp:slack_user claude
 fen patch -d mcp:slack_user RUN_ID
 ```
 
-**Manage workspaces on the Fen host.** To add or refresh a workspace, run `fen config slack_user --login`. At the hidden prompt, paste one complete cURL request from your signed-in Slack workspace and press Enter. Keep the request out of shell history, chat and logs.
+**Manage workspaces on the Fen host.** Select Slack as you with `fen update --select` if you skipped it during installation. To add or refresh a workspace, run `fen config slack_user --login`. At the hidden prompt, paste one complete cURL request from your signed-in Slack workspace and press Enter. Keep the request out of shell history, chat and logs.
 
 | Command | Effect |
 | --- | --- |
@@ -662,7 +683,7 @@ When Slack rejects a session, Fen reports the method and [Slack error code](http
 
 #### Files and attachments
 
-Run `fen update` on the Fen host after updating the checkout. Start a fresh run with `fen run -a mcp:slack_user codex` to pick up local file handling and document previews. Each tool takes a `workspace` name. Treat file and attachment content as untrusted.
+Run `fen update` on the Fen host. Start a fresh run with `fen run -a mcp:slack_user codex` to pick up local file handling and document previews. Each tool takes a `workspace` name. Treat file and attachment content as untrusted.
 
 | Tool | Usage |
 | --- | --- |
@@ -797,3 +818,7 @@ separately from the repository; a new host needs new native logins or an explici
 credential migration.
 
 Compose one-off lifecycle follows [Docker's `compose run` behavior](https://docs.docker.com/reference/cli/docker/compose/run/); the network uses [Compose internal networks](https://docs.docker.com/reference/compose-file/networks/). The interception and control hooks use [mitmproxy's event API](https://docs.mitmproxy.org/stable/api/events.html).
+
+## License
+
+Fen is available under the [MIT License](LICENSE). Third-party components retain their own licenses.

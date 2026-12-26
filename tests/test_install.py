@@ -36,6 +36,7 @@ class InstallTests(unittest.TestCase):
         self.runtime = self.base / "runtime"
         self.source.mkdir()
         for name in ("install.sh", "scripts/install.py", "scripts/fen.py", "compose.yaml",
+                     "scripts/components.py", "integrations/catalog.json",
                      *(f"{module}/package.json" for module in installer.SUBMODULES)):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,9 +47,13 @@ class InstallTests(unittest.TestCase):
         patch.object(installer, "INSTALL_ROOT", self.runtime).start()
         patch.object(installer.os, "chown").start()
         patch.dict(os.environ, {"SUDO_USER": ""}).start()
+        patch.object(installer, "install_linux").start()
+        patch.object(installer, "install_macos").start()
+        patch.object(sys.stdin, "isatty", return_value=False).start()
 
     def args(self, **changes):
         values = dict(source=None, ref=None, update=False, user=None, state=None,
+                      local=False, components=None, defaults=False, select=False,
                       prefix=None, egress_prefix=None, blocked_network=[])
         return argparse.Namespace(**(values | changes))
 
@@ -68,6 +73,7 @@ class InstallTests(unittest.TestCase):
             settings = installer.read_settings()
             settings.update(user=flags["--user"], state=flags["--state"], prefix=flags["--prefix"],
                             egress_prefix=flags["--egress-prefix"])
+            settings["components"] = flags["--components"].split(",")
             settings.setdefault("blocked_networks", [])
             self.save_settings(settings)
         return subprocess.CompletedProcess(argv, 0)
@@ -83,9 +89,9 @@ class InstallTests(unittest.TestCase):
         with patch.object(installer, "command", side_effect=self.fake_host_command) as command, \
                 patch.object(installer.pwd, "getpwnam", return_value=argparse.Namespace(pw_uid=1000)), \
                 redirect_stdout(io.StringIO()):
-            installer.install(self.args())
+            installer.install(self.args(local=True, components="codex"))
             self.assertEqual(installer.read_settings(), settings | {
-                "source": {"kind": "filesystem", "path": str(self.source)}})
+                "source": {"kind": "filesystem", "path": str(self.source), "local": True}, "components": ["codex"]})
             (self.source / "removed.py").unlink()
             (self.source / "uncommitted.py").write_text("new code")
             (self.source / "scripts/fen.py").write_text("edited code")
@@ -104,6 +110,73 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(installer.read_settings()["blocked_networks"], settings["blocked_networks"])
         self.assertEqual(installer.read_settings()["state"], settings["state"])
 
+    def test_normal_install_updates_from_github_without_touching_checkout(self):
+        # Stand in for GitHub with a local remote, then move main after install.
+        self.init_git()
+        upstream = self.base / "github.git"
+        self.git("clone", "--bare", self.source, upstream)
+        original_command = installer.command
+
+        def command(*args, **kw):
+            return original_command(*args, **kw) if args[0] == "git" else self.fake_host_command(*args, **kw)
+
+        self.assertEqual(installer.GITHUB["url"], "https://github.com/pranavgade20/fen.git")
+        self.assertEqual(installer.GITHUB["ref"], "main")
+        with patch.dict(installer.GITHUB, url=upstream.as_uri()), \
+                patch.object(installer, "command", side_effect=command), redirect_stdout(io.StringIO()):
+            installer.install(self.args(components="codex,playwright", user="operator", state=str(self.base / "private")))
+            self.assertEqual(installer.read_settings()["source"], installer.GITHUB)
+            self.assertFalse((self.runtime / "vendor/gsuite-mcp").exists())
+            self.commit("second")
+            self.git("push", upstream, "main")
+            (self.source / "version").write_text("uncommitted")
+            with patch.object(installer, "ROOT", self.runtime), patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.dict(installer.CATALOG, choose=lambda _: self.fail("Update should not prompt")):
+                installer.install(self.args(update=True))
+        self.assertEqual((self.runtime / "version").read_text(), "second")
+        self.assertEqual((self.source / "version").read_text(), "uncommitted")
+        self.assertEqual(installer.read_settings()["components"], ["codex", "playwright"])
+
+    def test_only_selected_submodules_are_required_or_initialized(self):
+        for directory in installer.SUBMODULES:
+            shutil.rmtree(self.source / directory)
+        with installer.fetch_source({"kind": "filesystem", "path": self.source}, ["codex"]) as path:
+            installer.sync_source(path, {}, ["codex"])
+        with self.assertRaisesRegex(ValueError, "Missing vendor/gsuite-mcp"):
+            installer.prepare_source(self.source, ["codex", "gmail"])
+        (self.source / ".git").mkdir()
+
+        def populate(*args):
+            self.assertEqual(args, ("-C", self.source, "submodule", "update", "--init", "--", "vendor/missive-mcp"))
+            module = self.source / "vendor/missive-mcp"
+            module.mkdir()
+            (module / "package.json").write_text("{}")
+
+        with patch.object(installer, "git_as_caller", side_effect=populate):
+            installer.prepare_source(self.source, ["claude", "missive"])
+        self.assertFalse((self.source / "vendor/gsuite-mcp").exists())
+
+    def test_interactive_selection_and_legacy_defaults(self):
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.dict(installer.CATALOG, choose=lambda selected: selected + ["gmail"]):
+            self.assertIn("gmail", installer.selection(self.args(), {}))
+            self.assertNotIn("gmail", installer.selection(self.args(defaults=True), {}))
+            self.assertEqual(installer.selection(self.args(update=True, select=True), {"components": ["codex"]}),
+                             ["codex", "gmail"])
+        legacy = installer.selection(self.args(update=True), self.settings())
+        self.assertIn("missive", legacy)
+        self.assertIn("slack_user", legacy)
+        for components in ("gmail", "", "codex,unknown"):
+            with self.assertRaises(ValueError):
+                installer.selection(self.args(components=components), {})
+
+    @LINUX_ONLY
+    def test_operator_is_invoking_user_even_when_uid_is_not_1000(self):
+        with patch.dict(os.environ, SUDO_USER="operator"):
+            self.assertEqual(installer.operator_name(None, {}), "operator")
+            self.assertEqual(installer.operator_name("other", {}), "other")
+            self.assertEqual(installer.operator_name(None, {"user": "original"}), "original")
+
     def test_source_copy_excludes_secrets_git_caches_and_symlinks(self):
         for name in (".git/config", ".env", "host.json", "state/secret", "node_modules/cache",
                      "__pycache__/cache.pyc", "nested/.env", "temp/session.har", "trace.har",
@@ -118,13 +191,14 @@ class InstallTests(unittest.TestCase):
         (state / "secret").write_text("keep")
         installer.sync_source(self.source, {"state": str(state)})
         self.assertEqual((state / "secret").read_text(), "keep")
-        for name in (".git", ".env", "state", "node_modules", "__pycache__", "nested/.env", "link"):
+        for name in (".git", ".env", "state", "node_modules", "__pycache__", "nested/.env", "link",
+                     "temp", "trace.har", ".fen", ".env.local", "events.jsonl", "token.json", "tls.key"):
             self.assertFalse((self.runtime / name).exists(), name)
         self.assertEqual((self.runtime / "install.sh").stat().st_mode & 0o7777, 0o755)
         self.assertEqual((self.runtime / "scripts/fen.py").stat().st_mode & 0o7777, 0o644)
 
     def test_missing_source_or_invalid_snapshot_keeps_installed_files(self):
-        self.save_settings(self.settings(source={"kind": "filesystem", "path": str(self.base / "missing")}))
+        self.save_settings(self.settings(source={"kind": "filesystem", "path": str(self.base / "missing"), "local": True}))
         (self.runtime / "old.py").write_text("keep")
         original = (self.runtime / "host.json").read_bytes()
         with patch.object(installer, "command") as command:
@@ -151,12 +225,13 @@ class InstallTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside the installed runtime"):
             installer.source_for(self.args(source=str(nested)), {})
 
-    def test_old_install_requires_explicit_source_once_and_cannot_change_host_identity(self):
+    def test_old_install_follows_github_and_cannot_change_host_identity(self):
         settings = self.settings()
-        with self.assertRaisesRegex(ValueError, "Run ./install.sh"):
-            installer.source_for(self.args(update=True), settings)
+        self.assertEqual(installer.source_for(self.args(update=True), settings), installer.GITHUB)
+        settings["source"] = {"kind": "filesystem", "path": str(self.source)}
+        self.assertEqual(installer.source_for(self.args(update=True), settings), installer.GITHUB)
         self.assertEqual(installer.source_for(self.args(), settings),
-                         {"kind": "filesystem", "path": str(self.source)})
+                         {"kind": "filesystem", "path": str(self.source), "local": False})
         for change in (dict(prefix="172.22.60"), dict(egress_prefix="172.22.61"), dict(state="/other")):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Existing host settings differ"):
                 installer.init_flags(self.args(**change), settings, "operator")

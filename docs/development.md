@@ -1,57 +1,49 @@
 # Develop and update Fen
 
-Keep your source in an ordinary directory on the host, such as `~/projects/fen`.
-It can be a Git checkout or a plain directory. Install once:
+The [standard installer](../README.md#quick-start) uses the checkout once.
+Subsequent `fen update` commands fetch GitHub `main` in a temporary directory.
+To work on Fen itself, opt into updates from a local directory.
 
 ```sh
 cd ~/projects/fen
-./install.sh
-```
-
-The installer sets up dependencies and services and remembers the absolute
-source path. It chooses the existing UID 1000 account as the operator, or creates
-`agent` if necessary. No bare Git remote, deployment hook, or manual copy to
-`/opt/fen` is required.
-
-| Path | Purpose |
-| --- | --- |
-| `~/projects/fen` | Editable source; the filesystem update source |
-| `/opt/fen` | Installed, root-owned runtime used by `fen` and systemd |
-| `/var/lib/fen` | Private credentials, logs and run state |
-
-Edit and test in the source directory, including with `fen run codex` or
-`fen run claude`. Changes made inside the sandbox persist in this directory.
-When ready, run from the **host shell**:
-
-```sh
+bash install.sh --local
+# Edit and test, then run from the host shell
 fen update
 ```
 
-This copies the current source, including uncommitted changes and new files,
-removes obsolete installed source, refreshes dependencies, rebuilds images,
-and updates services. It never pulls or modifies your checkout. `.git`, `.env`,
-`host.json`, local state and build caches are excluded from the source copy.
-Existing host configuration and private runtime state remain in place.
+Local updates copy the current source, including uncommitted changes and new
+files, remove obsolete installed source, rebuild selected images and refresh
+services. Only use a checkout you trust. On Linux the installer runs code
+from that checkout as root. Local state, Git metadata, captures, credentials
+and build caches matching the installer exclusions are skipped.
 
-Existing agents keep their current images; launch new runs to use rebuilt
-images. Updating the shared gateway can briefly interrupt active connections.
-Updating requires administrative sudo access, just like installing.
+| Path | Linux | macOS |
+| --- | --- | --- |
+| Installed application | `/opt/fen` | `~/.fen/app` |
+| Private runtime state | `/var/lib/fen` | `~/.fen/state` |
+| Launcher | `/usr/local/bin/fen` | `~/.local/bin/fen` |
 
-If you prefer to update directly from a Git remote, install with its URL:
+To follow another Git repository, supply its URL.
 
 ```sh
-./install.sh git@your-git-host:team/fen.git --ref main
+bash install.sh git@your-git-host:team/fen.git --ref main
 fen update
 ```
 
-Without `--ref`, the installer records the repository's default branch at
-installation time. Updates fetch that same branch; an explicit tag stays on
-that tag. Git fetches use the invoking administrator's credentials.
+Without `--ref`, Fen follows that repository's default branch as of installation.
+An explicit tag stays pinned. Git uses the invoking administrator's credentials.
+Rerun the installer without `--local` or a URL to return to GitHub updates.
+Host settings, login state and credentials persist across changes of source.
+Use `fen update --select` to change which components are installed.
 
-To move the filesystem source, switch to a different source, or migrate an old
-installation, rerun `./install.sh` from the desired directory (or pass a Git URL).
-Existing network settings, blocked networks, operator, state path, credentials
-and login state are retained without repeating the original flags.
+## Built-in integrations
+
+[The catalog](../integrations/catalog.json) lists the integrations in the
+checklist. Its keys are the MCP names used by the launcher. Each entry has a
+label and can specify a default selection, Compose service, submodule source,
+credential path relative to the state directory and setup instructions.
+Add any required service definition to `compose.yaml` and review the gateway
+and firewall policy in `scripts/fen.py` when adding a service.
 
 ## Integration setup scripts
 

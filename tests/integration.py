@@ -15,9 +15,11 @@ import time
 
 root = Path(__file__).resolve().parents[1]
 cfg = json.loads((root / "host.json").read_text())
+if "components" in cfg and not {"codex", "claude", "playwright"}.issubset(cfg["components"]):
+    raise SystemExit("Select Codex, Claude Code and Playwright with fen update --select before this test")
 state = Path(cfg["state"])
 workspace = Path(tempfile.mkdtemp(prefix="fen-test-", dir=cfg["home"]))
-os.chown(workspace, 1000, 1000)
+os.chown(workspace, cfg.get("uid", 1000), cfg.get("gid", 1000))
 shutil.copy(root / "tests/probe.py", workspace / "probe.py")
 os.chmod(workspace / "probe.py", 0o644)
 (workspace / "probe-config.json").write_text(json.dumps({

@@ -365,13 +365,15 @@ while True:
 """
             stack.enter_context(patch.object(fen, "controller_args",
                                             return_value=[sys.executable, "-c", job, str(root)]))
-            args = argparse.Namespace(action="run", tool="codex", workspace=root, command=[], detach=False)
+            # The launcher rejects a workspace that overlaps its private state.
+            workspace = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="fen-project-", dir=temp_root)))
+            args = argparse.Namespace(action="run", tool="codex", workspace=workspace, command=[], detach=False)
             try:
                 _, fd = self.child(lambda: fen.start_session(args))
                 self.wait_for(lambda: (root / "ready").exists(), "terminal job did not start")
                 ready = json.loads((root / "ready").read_text())
                 self.assertTrue(ready["tty"])
-                self.assertEqual(ready["cwd"], str(root.resolve()))  # macOS temp dirs are symlinked
+                self.assertEqual(ready["cwd"], str(workspace.resolve()))  # macOS temp dirs are symlinked
                 self.wait_for(lambda: "READY" in fen.read_agent(RUN), "read missed initial output")
                 # Losing the controlling PTY simulates the SSH connection ending.
                 os.close(fd)

@@ -1,6 +1,8 @@
 FROM node:24-bookworm-slim
 ARG AGENT
 ARG CLI_VERSION
+ARG FEN_AGENT_UID=1000
+ARG FEN_AGENT_GID=1000
 # Antigravity CLI: a native binary with no npm package. URLs and SHA-512 sums come from
 # https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_{amd64,arm64}.json
 # (what https://antigravity.google/cli/install.sh reads); bump all four together with CLI_VERSION.
@@ -13,9 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git gh curl wget vim-tiny build-essential python3 python3-venv procps \
     ca-certificates openssh-client ripgrep less jq sudo poppler-utils \
     && rm -rf /var/lib/apt/lists/*
-RUN usermod -l "$AGENT" -d "/home/$AGENT" -m node \
-    && groupmod -n "$AGENT" node \
-    && mkdir -p /workspace && chown 1000:1000 /workspace \
+RUN groupmod -o -g "$FEN_AGENT_GID" -n "$AGENT" node \
+    && usermod -u "$FEN_AGENT_UID" -g "$AGENT" -l "$AGENT" -d "/home/$AGENT" -m node \
+    && mkdir -p /workspace && chown "$FEN_AGENT_UID:$FEN_AGENT_GID" /workspace \
     && if [ "$AGENT" = codex ]; then npm install -g "@openai/codex@$CLI_VERSION"; \
        elif [ "$AGENT" = antigravity ]; then \
          case "$TARGETARCH" in \
@@ -75,6 +77,6 @@ COPY auto-settings.json /usr/local/share/fen-auto-settings.json
 ENV FEN_AGENT=${AGENT}
 # Fen pins agent versions in the image; the binary is root-owned and must not self-update.
 ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
-USER 1000:1000
+USER ${FEN_AGENT_UID}:${FEN_AGENT_GID}
 WORKDIR /workspace
 ENTRYPOINT ["python3", "/usr/local/bin/fen-entrypoint"]

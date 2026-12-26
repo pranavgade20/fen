@@ -25,3 +25,4 @@ tmp/
 token.json
 oauth-client.json
 /version.json
+/components.json
