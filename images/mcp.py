@@ -1,6 +1,7 @@
 """Stable MCP discovery/call tools for providers granted during a conversation."""
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -66,11 +67,15 @@ class Bridge:
         self.config, self.host, self.port = Path(config), host, port
         self.sessions = {}
         self.processes = {}
+        self.file_bridges = {}
 
     def close(self):
         for process in self.processes.values():
             process.close()
         self.processes.clear()
+        for bridge in self.file_bridges.values():
+            bridge.close()
+        self.file_bridges.clear()
 
     def exchange(self, server, method, params, config, notification=False):
         if server in config.get('servers', {}):
@@ -82,6 +87,26 @@ class Bridge:
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if not notification:
             message['id'] = ident
+        # Live grants need the same path restrictions, binary conversion and
+        # response size limit as the dedicated Slack user bridge.
+        if re.fullmatch(r'slack_user(?:_[1-9])?', server):
+            if server not in self.file_bridges:
+                adapter = runpy.run_path(str(Path(__file__).with_name('mcp_http.py')))['Bridge']
+                output = Path('/workspace/.fen/mcp-output') if os.access('/workspace', os.W_OK) else Path('/tmp/fen-mcp-output')
+                self.file_bridges[server] = adapter(server, config['token'], self.host, self.port, output=output)
+            bridge = self.file_bridges[server]
+            bridge.token = config['token']
+            replies = []
+            bridge.write = replies.append
+            bridge.handle(message)
+            if notification:
+                return {}
+            reply = next((r for r in replies if r.get('id') == ident), None)
+            if not reply or 'error' in reply:
+                self.sessions.pop(server, None)
+                raise ValueError('Missing Slack MCP response' if not reply else reply['error']['message'])
+            self.sessions[server] = (bridge.session, bridge.protocol)
+            return reply['result']
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream',
                    'X-Agent-Key': config['token']}
         session, version = self.sessions.get(server, (None, None))
@@ -166,6 +191,9 @@ class Bridge:
                 del self.processes[name]
                 self.sessions.pop(name, None)
         self.sessions = {name: value for name, value in self.sessions.items() if name in config['mcps']}
+        for name in list(self.file_bridges):
+            if name not in config['mcps']:
+                self.file_bridges.pop(name).close()
         args = params.get('arguments', {})
         if not isinstance(args, dict):
             raise ValueError('Expected an arguments object')

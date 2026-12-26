@@ -81,10 +81,10 @@ class SlackSetup(unittest.TestCase):
         self.assertIn("--stdin", help_text)
         self.assertNotIn("JSON", help_text)
         self.assertNotIn("--check", help_text)
-        named = call("slack_user", "lisa1")
+        named = call("slack_user", "example-team1")
         self.assertEqual(named.returncode, 2)
         self.assertIn("fen config slack_user --login", named.stderr)
-        self.assertNotIn("lisa1", named.stderr)
+        self.assertNotIn("example-team1", named.stderr)
         result = call("slack_user", "--stdin", data="curl 'https://Example-Team.slack.com/api/test'")
         self.assertEqual(result.returncode, 1)
         self.assertIn('"subdomain": "example-team"', result.stdout)
@@ -147,6 +147,17 @@ class SlackSetup(unittest.TestCase):
                 run.assert_called_once_with(["/test/fen", "secret", "slack-user-session", "example"],
                                             input=json.dumps(SESSION), text=True)
                 self.assertEqual(out.getvalue() + err.getvalue(), "")
+
+    def test_login_preserves_browser_route_and_build_metadata(self):
+        data = (b"curl 'https://example.slack.com/api/search.modules.people?slack_route=TEXAMPLE123&_x_version_ts=1797966456' "
+                b"-b 'd=xoxd-fake%3D' -F 'token=xoxc-fake'")
+        expected = SESSION | {"route": "TEXAMPLE123", "version_ts": "1797966456"}
+        with patch.dict(os.environ, {"FEN_BIN": "/test/fen"}), \
+                patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            self.assertEqual(self.guide["main"](["--login", "--stdin"]), 0)
+            run.assert_called_once_with(["/test/fen", "secret", "slack-user-session", "example"],
+                                        input=json.dumps(expected), text=True)
 
     def test_login_rejects_incomplete_ambiguous_or_invalid_requests_without_saving(self):
         for options in ("-b 'd=xoxd-fake' --data 'other=xoxc-fake'",
@@ -302,23 +313,23 @@ class SlackWorkspaceCommands(unittest.TestCase):
         self.assertEqual(fen.slack_workspaces(), ["old-name"])
 
     def test_two_label_hosts_keep_the_full_domain_and_use_the_first_label_locally(self):
-        self.cli("--login", domain="Mats-Research.Enterprise")
+        self.cli("--login", domain="Example-Team.Enterprise")
         self.cli("--add", domain="example.region-2")
         self.assertEqual(self.cli("--list").splitlines(), [
             "example\texample.region-2.slack.com",
-            "mats-research\tmats-research.enterprise.slack.com",
+            "example-team\texample-team.enterprise.slack.com",
         ])
-        self.cli("--reauth", domain="mats-research.enterprise", token="xoxc-new")
-        path = self.sessions / "mats-research"
-        expected = SESSION | {"subdomain": "mats-research.enterprise", "token": "xoxc-new"}
+        self.cli("--reauth", domain="example-team.enterprise", token="xoxc-new")
+        path = self.sessions / "example-team"
+        expected = SESSION | {"subdomain": "example-team.enterprise", "token": "xoxc-new"}
         self.assertEqual(json.loads(path.read_text()), expected)
-        for other in ("mats-research", "mats-research.region-2"):
+        for other in ("example-team", "example-team.region-2"):
             with self.assertRaisesRegex(ValueError, "Cannot match"):
                 self.cli("--login", domain=other)
             with self.assertRaisesRegex(ValueError, "Cannot match"):
-                self.cli("--reauth", "mats-research", domain=other)
+                self.cli("--reauth", "example-team", domain=other)
         self.assertEqual(json.loads(path.read_text()), expected)
-        self.cli("--remove", "mats-research")
+        self.cli("--remove", "example-team")
         self.assertEqual(fen.slack_workspaces(), ["example"])
 
     def test_invalid_flags_names_and_non_slack_operations_are_rejected(self):
@@ -371,7 +382,9 @@ class StoredSlackSession(unittest.TestCase):
         for change, hint in [({"fake-secret": "private"}, "extra fields"),
                              ({"subdomain": "fake.extra.example"}, "Invalid subdomain"),
                              ({"token": "fake-token"}, "Invalid token"),
-                             ({"cookie": "fake-cookie"}, "Invalid cookie")]:
+                             ({"cookie": "fake-cookie"}, "Invalid cookie"),
+                             ({"route": "invalid"}, "Invalid route"),
+                             ({"version_ts": "latest"}, "Invalid version_ts")]:
             with self.assertRaisesRegex(ValueError, hint) as ctx:
                 fen.slack_session(json.dumps(SESSION | change))
             self.assertNotIn("fake", str(ctx.exception))

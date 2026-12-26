@@ -21,14 +21,18 @@ def parse(value):
     except (ValueError, RecursionError):
         raise ValueError(error) from None
     fields = {"subdomain": SUBDOMAIN, "token": TOKEN, "cookie": COOKIE}
+    optional = {"route": re.compile(r"[A-Z][A-Z0-9]{1,31}(?::[A-Z][A-Z0-9]{1,31})?"),
+                "version_ts": re.compile(r"[0-9]{10,11}")}
     if not isinstance(data, dict):
         raise ValueError(f"{error} Supply a single object.")
     # Only name known fields. Unexpected keys and values can contain secrets.
     if missing := fields.keys() - data.keys():
         raise ValueError(f"{error} Missing {', '.join(sorted(missing))}.")
-    if data.keys() - fields.keys():
+    if data.keys() - fields.keys() - optional.keys():
         raise ValueError(f"{error} Remove extra fields.")
-    for key, pattern in fields.items():
+    for key, pattern in {**fields, **optional}.items():
+        if key not in data:
+            continue
         if not isinstance(data[key], str) or not pattern.fullmatch(data[key]) or data[key] == PLACEHOLDERS.get(key):
             raise ValueError(f"{error} Invalid {key} format.")
     return data

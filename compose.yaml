@@ -184,6 +184,7 @@ services:
     environment:
       <<: *proxy
       FEN_SLACK_USER_DRAFTS: "${FEN_SLACK_USER_DRAFTS:-false}"
+      FEN_SLACK_USER_UPLOADS: "${FEN_SLACK_USER_UPLOADS:-false}"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_STATE:-/var/lib/fen}/services/slack-user/tls:/tls:ro

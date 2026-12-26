@@ -55,7 +55,8 @@ slack_session = SLACK_SESSION["parse"]
 SLACK_USER_READS = json.loads((ROOT / "images/slack-reads.json").read_text())
 # Host settings changeable with fen config; they apply to runs started afterwards.
 OPTIONS = {"share_browser": "Runs share one browser (tabs, cookies and logins) instead of one each",
-           "slack_user_drafts": "Allow slack_user to create unsent drafts in workspaces with a web session"}
+           "slack_user_drafts": "Allow slack_user to create unsent drafts in workspaces with a web session",
+           "slack_user_uploads": "Allow private Slack file uploads without sharing"}
 # Text settings; slack_mcp_source applies at the next fen build and fen up.
 TEXT_OPTIONS = {"slack_mcp_source": "Absolute path of the slack-mcp source the slack service is built from",
                 "ssh_networks": "Private IPv4 ranges SSH grants may reach, comma-separated (100.64.0.0/10 for Tailscale)"}
@@ -1480,7 +1481,8 @@ def render_registry():
         prefix + ".4": {"name": "missive", "role": "service", "domains": ["public.missiveapp.com"]},
         prefix + ".6": {"name": "slack", "role": "service", "domains": ["slack.com"]},
         prefix + ".7": {"name": "slack_user", "role": "service", "domains": ["slack.com"],
-                       "reads": SLACK_USER_READS, "drafts": CFG.get("slack_user_drafts") is True},
+                       "reads": SLACK_USER_READS, "drafts": CFG.get("slack_user_drafts") is True,
+                       "uploads": CFG.get("slack_user_uploads") is True},
     }
     shared = False
     for record in load(STATE / "registry.json", {}).values():
@@ -1688,7 +1690,8 @@ def write_env():
     slack = f"FEN_SLACK_MCP={CFG['slack_mcp_source']}\n" if CFG.get("slack_mcp_source") else ""
     atomic(ROOT / ".env", f"FEN_STATE={STATE}\nFEN_PREFIX={CFG['prefix']}\n"
            f"FEN_EGRESS_PREFIX={CFG['egress_prefix']}\nFEN_HOME={CFG['home']}\n"
-           f"FEN_SLACK_USER_DRAFTS={str(CFG.get('slack_user_drafts') is True).lower()}\n" + slack)
+           f"FEN_SLACK_USER_DRAFTS={str(CFG.get('slack_user_drafts') is True).lower()}\n"
+           f"FEN_SLACK_USER_UPLOADS={str(CFG.get('slack_user_uploads') is True).lower()}\n" + slack)
 
 
 def init(args):
@@ -2260,19 +2263,20 @@ def configure(name=None, value=None):
             value = check_ssh_networks(value)
         elif value not in ("true", "false"):
             raise ValueError(f"{name} takes true or false")
+        slack_user_setting = name in ("slack_user_drafts", "slack_user_uploads")
         with locked():
             settings = load(SETTINGS)
             settings[name] = value if name in TEXT_OPTIONS else value == "true"
             atomic(SETTINGS, settings)
             CFG.update(settings)
-            if name in ("slack_mcp_source", "slack_user_drafts"):
+            if name == "slack_mcp_source" or slack_user_setting:
                 write_env()
-            if name in ("ssh_networks", "slack_user_drafts"):
+            if name == "ssh_networks" or slack_user_setting:
                 render_registry()
         if name == "ssh_networks":
             install_firewall()
             print(f"ssh_networks = {value or '(none)'}. Applied to the gateway and firewall now.")
-        elif name in TEXT_OPTIONS or name == "slack_user_drafts":
+        elif name in TEXT_OPTIONS or slack_user_setting:
             print(f"{name} = {value}. Run {ADMIN}fen up to apply it.")
         else:
             print(f"{name} = {value}. New runs use it; running ones keep their setting.")

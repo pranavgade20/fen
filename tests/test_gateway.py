@@ -137,21 +137,26 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             return flow.response is None
 
         draft = 'https://example.slack.com/api/drafts.create'
+        update = 'https://example.slack.com/api/drafts.update'
+        listing = 'https://example.slack.com/api/drafts.list'
         # A live patch by a pre-upgrade controller restores this older registry shape.
-        for method in ('users.list', 'users.conversations', 'conversations.history', 'conversations.replies',
-                       'search.messages', 'files.info'):
-            for host in ('example.slack.com', 'mats-research.enterprise.slack.com', 'example.region-2.slack.com'):
+        for method in ('client.channels', 'client.dms', 'client.init', 'search.modules.people',
+                       'conversations.history', 'conversations.replies', 'search.modules.messages',
+                       'files.info', 'files.list', 'search.modules.files'):
+            for host in ('example.slack.com', 'example-team.enterprise.slack.com', 'example.region-2.slack.com'):
                 self.assertTrue(await allowed(f'https://{host}/api/{method}'), (host, method))
-        self.assertFalse(await allowed(draft))
+        for path in (draft, update, listing):
+            self.assertFalse(await allowed(path))
         self.assertFalse(await allowed('https://slack.com/api/chat.postMessage'))
         self.g.clients[ip]['reads'] = ['conversations.history', 'chat.postMessage']
-        self.assertFalse(await allowed('https://example.slack.com/api/users.list'))
+        self.assertFalse(await allowed('https://example.slack.com/api/search.modules.people'))
         for enabled in (True, False):
             self.g.clients[ip]['drafts'] = enabled
-            self.assertEqual(await allowed(draft), enabled)
+            for path in (draft, update, listing):
+                self.assertEqual(await allowed(path), enabled)
+                self.assertFalse(await allowed(path, 'GET'))
+                self.assertFalse(await allowed(path + '?send=true'))
             self.assertEqual(await allowed('https://example.region-2.slack.com/api/drafts.create'), enabled)
-            self.assertFalse(await allowed(draft, 'GET'))
-            self.assertFalse(await allowed(draft + '?send=true'))
             for url in ['https://hooks.slack.com/services/test', 'https://example.slack.com/api/chat.postMessage',
                         'https://example.region-2.slack.com/api/chat.postMessage',
                         'https://example.region.extra.slack.com/api/conversations.history',
@@ -160,15 +165,81 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                         'https://example.region.slack.com:8443/api/conversations.history',
                         'https://slack.com/api/conversations.history', 'https://example.slack.com/api/conversations.history?send=true',
                         'https://example.slack.com/api/chat.scheduleMessage', 'https://example.slack.com/api/drafts.send',
-                        'https://example.slack.com/api/files.completeUploadExternal', 'https://example.slack.com/api/unknown',
+                        'https://example.slack.com/api/files.completeUpload', 'https://example.slack.com/api/unknown',
                         'https://example.slack.com/api/conversations.history/../chat.postMessage',
                         'http://example.slack.com/api/conversations.history', 'https://files.slack.com/upload/v1/test']:
                 for method in ('GET', 'POST'):
                     self.assertFalse(await allowed(url, method), (method, url))
             self.assertFalse(await allowed('https://example.slack.com/api/conversations.history', 'GET'))
             self.assertTrue(await allowed('https://example.slack.com/api/conversations.history'))
+            browser_query = ('_x_id=aaaa1111-1700000000.123&_x_gantry=true&_x_desktop_ia=4&_x_ia_version=ia4'
+                             '&_x_csid=example12345&slack_route=TEXAMPLE123&_x_version_ts=1797966456'
+                             '&_x_foreground=true&_x_fg_v2=true&_x_fg_src=focus_event&_x_fg_chk=001101000'
+                             '&_x_frontend_build_type=current&fp=72&_x_num_retries=0')
+            self.assertTrue(await allowed('https://example.slack.com/api/conversations.history?' + browser_query))
+            self.assertTrue(await allowed('https://app.slack.com/client/TEXAMPLE123', 'GET'))
+            self.assertTrue(await allowed('https://example.slack.com/', 'GET'))
+            self.assertFalse(await allowed('https://app.slack.com/client/TEXAMPLE123?version=1', 'GET'))
+            self.assertFalse(await allowed('https://app.slack.com/client/TEXAMPLE123/C123', 'GET'))
             self.assertTrue(await allowed('https://files.slack.com/files-pri/T-F/download/example', 'GET'))
             self.assertFalse(await allowed('https://files.slack.com/files-pri/T-F/download/example'))
+
+    async def test_slack_private_uploads_cannot_share_and_hide_upload_urls(self):
+        ip = '172.30.80.7'
+        client = self.g.clients[ip] = {'name': 'slack_user', 'role': 'service', 'domains': ['slack.com']}
+        reserve = 'https://example.slack.com/api/files.getUploadURL'
+        transfer = 'https://files.slack.com/upload/v1/private-capability'
+        finish = 'https://example.slack.com/api/files.completeUpload'
+        file = {'id': 'F123', 'title': 'test'}
+        body = {'token': 'xoxc-fake', 'files': json.dumps([file]), '_x_reason': 'upload-queue',
+                '_x_mode': 'online', '_x_app_name': 'client', '_x_sonic': 'true'}
+        boundary = '----geckoformboundary' + 'a' * 32
+        multipart_type = 'multipart/form-data; boundary=' + boundary
+
+        def multipart(fields):
+            return b''.join(('--' + boundary + '\r\nContent-Disposition: form-data; name="' + key +
+                             '"\r\n\r\n' + value + '\r\n').encode() for key, value in fields.items()) + \
+                ('--' + boundary + '--\r\n').encode()
+
+        async def request(url, data=body, kind=None, **headers):
+            flow = self.flow('/', 8080, ip)
+            if isinstance(data, bytes):
+                content = data
+            elif kind is None and isinstance(data, dict):
+                content = multipart(data)
+            else:
+                content = json.dumps(data).encode()
+            flow.request = http.Request.make('POST', url, content=content,
+                                             headers={'content-type': kind or multipart_type, **headers})
+            await self.g.requestheaders(flow)
+            if not flow.response:
+                await self.g.request(flow)
+            return flow
+
+        for url in [reserve, transfer, finish]:
+            self.assertEqual((await request(url)).response.status_code, 403)
+        client['uploads'] = True
+        self.assertIsNone((await request(reserve)).response)
+        self.assertIsNone((await request(transfer, b'test', 'application/octet-stream')).response)
+        for args in ({'Cookie': 'test'}, {'authorization': 'test'}):
+            self.assertEqual((await request(transfer, b'test', 'application/octet-stream', **args)).response.status_code, 403)
+        self.assertNotIn('private-capability', self.output.getvalue())
+        success = await request(finish)
+        self.assertIsNone(success.response)
+        self.assertFalse(success.request.stream)
+        self.assertIn(json.dumps([file]).encode(), success.request.content)
+        for extra in ('channel', 'channels', 'channel_id', 'thread_ts', 'initial_comment', 'blocks'):
+            for payload in [body | {extra: 'D123'}, body | {'files': json.dumps([file | {extra: 'D123'}])}]:
+                self.assertEqual((await request(finish, payload)).response.status_code, 403)
+        for invalid in [b'bad', {}, [], body | {'files': '[]'}, body | {'files': json.dumps([file, file])},
+                        body | {'files': json.dumps([{'id': 'U123'}])},
+                        body | {'files': json.dumps([{'id': 'F123', 'title': 'a' * 9000}])}]:
+            self.assertEqual((await request(finish, invalid)).response.status_code, 403)
+        for url in [finish + '?channel_id=D123', reserve + '?channels=test', 'https://example.slack.com/api/chat.postMessage',
+                    'https://example.slack.com/api/files.upload', 'https://example.slack.com/api/files.sharedPublicURL',
+                    'https://example.slack.com/api/drafts.create']:
+            self.assertEqual((await request(url)).response.status_code, 403)
+        self.assertEqual((await request(finish, body, 'application/x-www-form-urlencoded')).response.status_code, 403)
 
     async def test_custom_mcp_routes_per_run_and_keeps_headers_out_of_audit(self):
         client = self.g.clients['172.30.80.20']

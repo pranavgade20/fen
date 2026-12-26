@@ -392,13 +392,13 @@ module['main']()
             self.assertNotIn('slack_user', fen.enabled_mcps())
             with self.assertRaisesRegex(ValueError, 'Unknown capability|not configured'):
                 fen.select_capabilities([('add', 'mcp:slack_user')], [])
-            fen.atomic(Path(tmp) / 'services/slack-user/credentials/lisa', 'xoxp-person\n')
+            fen.atomic(Path(tmp) / 'services/slack-user/credentials/example-team', 'xoxp-person\n')
             self.assertNotIn('slack_user', fen.enabled_mcps())
             fen.up()
             compose.assert_any_call('stop', 'slack-user')
             self.assertNotIn('slack-user', compose.call_args.args)
             compose.reset_mock()
-            fen.atomic(Path(tmp) / 'services/slack-user/sessions/lisa',
+            fen.atomic(Path(tmp) / 'services/slack-user/sessions/example-team',
                        {'subdomain': 'example', 'token': 'xoxc-test', 'cookie': 'xoxd-test'})
             self.assertIn('slack_user', fen.enabled_mcps())
             self.assertNotIn('mcp:slack_user', fen.select_capabilities([]))
@@ -410,7 +410,7 @@ module['main']()
             fen.render_registry()
             gateway = json.loads((Path(tmp) / 'config/gateway.json').read_text())
             self.assertEqual(gateway['clients']['172.30.90.7'], {'name': 'slack_user', 'role': 'service',
-                             'domains': ['slack.com'], 'reads': fen.SLACK_USER_READS, 'drafts': False})
+                             'domains': ['slack.com'], 'reads': fen.SLACK_USER_READS, 'drafts': False, 'uploads': False})
             self.assertEqual(gateway['mcps']['slack_user'], {'host': '172.30.90.7', 'port': 8443, 'scheme': 'https', 'path': '/mcp',
                                                              'internal': True, 'secret': 'slack-user-mcp-key'})
             self.assertIn('{ 172.30.90.3,172.30.90.4,172.30.90.6,172.30.90.7 }', fen.firewall_text())
@@ -437,6 +437,14 @@ module['main']()
                 self.assertIn('conversations.history', user['reads'])
                 self.assertTrue(set(user['reads']).isdisjoint({'chat.postMessage', 'chat.scheduleMessage', 'drafts.create'}))
                 self.assertNotIn('drafts', clients['172.30.90.6'])
+                self.assertFalse(user['uploads'])
+                self.assertIn('FEN_SLACK_USER_UPLOADS=false', (Path(tmp) / '.env').read_text())
+            fen.configure('slack_user_uploads', 'true')
+            self.assertIn('FEN_SLACK_USER_UPLOADS=true', (Path(tmp) / '.env').read_text())
+            user = json.loads((Path(tmp) / 'config/gateway.json').read_text())['clients']['172.30.90.7']
+            self.assertTrue(user['uploads'])
+            self.assertFalse(user['drafts'])
+            self.assertNotIn('files.completeUpload', user['reads'])
 
     def test_slack_user_sessions_are_private_and_ignore_legacy_tokens(self):
         session = {'subdomain': 'example-team', 'token': 'xoxc-test', 'cookie': 'xoxd-test%2B%3D'}
@@ -452,13 +460,13 @@ module['main']()
                         fen.main(['secret', 'slack-user-session', name])
 
                 with self.assertRaisesRegex(ValueError, 'Only slack-user-session'):
-                    fen.main(['secret', 'slack-token', 'lisa'])
+                    fen.main(['secret', 'slack-token', 'example-team'])
                 with self.assertRaisesRegex(ValueError, 'Name the workspace'):
                     fen.main(['secret', 'slack-user-session'])
                 with self.assertRaisesRegex(ValueError, 'Workspace names'):
-                    save('../lisa', session)
-                save('lisa', session)
-                path = folder / 'sessions/lisa'
+                    save('../example-team', session)
+                save('example-team', session)
+                path = folder / 'sessions/example-team'
                 self.assertEqual(json.loads(path.read_text()), session)
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 self.assertIn('slack_user', fen.enabled_mcps())
@@ -469,23 +477,23 @@ module['main']()
                                 dict(cookie=''), dict(cookie='xoxd-placeholder'), dict(token='xoxc-placeholder'),
                                 dict(cookie='xoxd-test; other=value'), dict(cookie='xoxd-test\nextra'), dict(extra='b')]:
                     with self.assertRaisesRegex(ValueError, 'expects JSON') as ctx:
-                        save('lisa', session | invalid)
+                        save('example-team', session | invalid)
                     self.assertNotIn('xoxc-test', str(ctx.exception))
                 self.assertEqual(json.loads(path.read_text()), session)
                 up.assert_called_once()
                 compose.assert_called_once()
-                fen.atomic(folder / 'credentials/lisa', 'xoxp-original\n')
+                fen.atomic(folder / 'credentials/example-team', 'xoxp-original\n')
                 fen.atomic(folder / 'credentials/other', 'xoxp-other\n')
-                save('lisa', session | {'token': 'xoxc-new'})
+                save('example-team', session | {'token': 'xoxc-new'})
                 self.assertEqual(json.loads(path.read_text())['token'], 'xoxc-new')
-                self.assertEqual((folder / 'credentials/lisa').read_text(), 'xoxp-original\n')
-                self.assertEqual(fen.slack_workspaces(), ['lisa'])
+                self.assertEqual((folder / 'credentials/example-team').read_text(), 'xoxp-original\n')
+                self.assertEqual(fen.slack_workspaces(), ['example-team'])
                 save('other', session | {'subdomain': 'other'})
-                self.assertEqual(fen.slack_workspaces(), ['lisa', 'other'])
-                self.assertIn('slack_user reads lisa, other', out.getvalue())
+                self.assertEqual(fen.slack_workspaces(), ['example-team', 'other'])
+                self.assertIn('slack_user reads example-team, other', out.getvalue())
                 subdomain = '3' + 'a' * 62
                 save(subdomain, session | {'subdomain': subdomain})
-                self.assertEqual(fen.slack_workspaces(), [subdomain, 'lisa', 'other'])
+                self.assertEqual(fen.slack_workspaces(), [subdomain, 'example-team', 'other'])
                 with self.assertRaisesRegex(ValueError, 'Workspace names'):
                     save(subdomain + 'a', session)
                 self.assertNotIn('xox', out.getvalue())

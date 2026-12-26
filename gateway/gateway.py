@@ -25,6 +25,11 @@ from mitmproxy import http
 SENSITIVE = re.compile(r"authorization|cookie|token|secret|password|key|credential|signature", re.I)
 PROVIDERS = {"api.openai.com", "api.anthropic.com"}
 SLACK_USER_READS = frozenset(json.loads((Path(__file__).resolve().parents[1] / 'images/slack-reads.json').read_text()))
+SLACK_USER_QUERY = frozenset({
+    "_x_id", "_x_gantry", "_x_desktop_ia", "_x_ia_version", "_x_csid", "slack_route",
+    "_x_version_ts", "_x_foreground", "_x_fg_v2", "_x_fg_src", "_x_fg_chk",
+    "_x_frontend_build_type", "fp", "_x_num_retries",
+})
 LLM = runpy.run_path(str(Path(__file__).with_name('llm.py')))
 SSH_PORT = 8082
 SSH_CONNECT = re.compile(rb"CONNECT ([A-Za-z0-9.-]{1,253}):(\d{1,5}) HTTP/1\.[01]")
@@ -70,6 +75,9 @@ class AuditHandler(logging.Handler):
 
 def redact_url(value):
     parts = urlsplit(value)
+    # Slack's one-time upload capability is in the path, not the query.
+    if parts.hostname == "files.slack.com" and parts.path.startswith("/upload/"):
+        return "https://files.slack.com/upload/[REDACTED]"
     # Query values can contain OAuth codes, signed URLs, search terms, or PII.
     query = urlencode([(k, "[REDACTED]") for k, _ in parse_qsl(parts.query, keep_blank_values=True)])
     authority = parts.netloc.rsplit('@',1)[-1]
@@ -83,23 +91,83 @@ def redact_headers(headers):
 
 
 def slack_user_allowed(client, req):
-    """Allow only workspace web API calls and private file downloads."""
+    """Allow only workspace web API calls and tightly scoped file transfers."""
     if req.scheme != "https" or req.port != 443 or "upgrade" in req.headers:
         return False
     host = req.host.lower()
-    path = req.path.partition("?")[0]
+    path, separator, query = req.path.partition("?")
     if host == "files.slack.com":
+        if req.method == "POST":
+            return (client.get("uploads") is True and "authorization" not in req.headers and "cookie" not in req.headers
+                    and req.headers.get("content-type") == "application/octet-stream"
+                    and bool(re.fullmatch(r"/upload/v1/[A-Za-z0-9_+=-]+", req.path)))
         return (req.method == "GET" and path.startswith("/files-pri/")
                 and ".." not in path and "%2e" not in path.lower())
-    if (req.method != "POST" or req.path != path or not path.startswith("/api/")
+    workspace_host = re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,2}slack\.com", host)
+    if req.method == "GET" and not separator and (
+            (host == "app.slack.com" and re.fullmatch(r"/client/[A-Z][A-Z0-9]{1,31}(?::[A-Z][A-Z0-9]{1,31})?", path))
+            or (workspace_host and path == "/")):
+        return True
+    try:
+        query_fields = parse_qsl(query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return False
+    if separator and (not query_fields or any(key not in SLACK_USER_QUERY for key, _ in query_fields)):
+        return False
+    if (req.method != "POST" or not path.startswith("/api/")
             or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,2}slack\.com", host)):
         return False
-    if path == "/api/drafts.create":
+    if path in {"/api/drafts.create", "/api/drafts.update", "/api/drafts.list"}:
         return client.get("drafts") is True
+    if path == "/api/files.getUploadURL":
+        return client.get("uploads") is True
+    if path == "/api/files.completeUpload":
+        length = req.headers.get("content-length", "")
+        return (client.get("uploads") is True
+                and req.headers.get("content-type", "").startswith("multipart/form-data; boundary=")
+                and "content-encoding" not in req.headers and "transfer-encoding" not in req.headers
+                and bool(re.fullmatch(r"[0-9]{1,4}", length)) and 0 < int(length) <= 8192)
     # Live patches from pre-upgrade controllers rewrite the registry without
     # "reads". A supplied list can narrow the image's read policy, never expand it.
     method = path.removeprefix("/api/")
     return method in SLACK_USER_READS and method in client.get("reads", SLACK_USER_READS)
+
+
+def private_slack_upload(req):
+    """Validate a single-file multipart completion without any sharing fields."""
+    raw = req.raw_content or b""
+    content_type = req.headers.get("content-type", "")
+    match = re.fullmatch(r"multipart/form-data; boundary=([A-Za-z0-9-]{20,100})", content_type)
+    if not raw or len(raw) > 8192 or not match:
+        return False
+    fields = {}
+    for part in raw.split(b"--" + match.group(1).encode())[1:-1]:
+        field = re.fullmatch(rb'\r\nContent-Disposition: form-data; name="([A-Za-z0-9_]+)"\r\n\r\n(.*?)\r\n', part, re.S)
+        if not field:
+            return False
+        name = field.group(1).decode()
+        if name in fields:
+            return False
+        try:
+            fields[name] = field.group(2).decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    if set(fields) - {"token", "files", "_x_reason", "_x_mode", "_x_app_name", "_x_sonic"} or "files" not in fields:
+        return False
+    try:
+        body = json.loads(fields["files"])
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(body, list) or len(body) != 1:
+        return False
+    file = body[0]
+    if not isinstance(file, dict) or set(file) - {"id", "title"}:
+        return False
+    if not isinstance(file.get("id"), str) or not re.fullmatch(r"F[A-Z0-9]{2,30}", file["id"]):
+        return False
+    if "title" in file and (not isinstance(file["title"], str) or not 1 <= len(file["title"]) <= 255):
+        return False
+    return True
 
 
 class Gateway:
@@ -463,6 +531,8 @@ class Gateway:
                 if client["name"] == "slack_user" and not slack_user_allowed(client, req):
                     self.deny(flow, "Slack user API method is not allowed")
                     return
+                if client["name"] == "slack_user" and req.path.partition("?")[0] == "/api/files.completeUpload":
+                    flow.metadata["fen_private_upload"] = True
         req.headers.pop("proxy-authorization", None)
         req.headers.pop("x-agent-key", None)
         # Do not trust an independently supplied Host header. Keep mitmproxy's
@@ -480,13 +550,17 @@ class Gateway:
             self.deny(flow, "Upstream blocked by monitor policy")
             return
         self.active[flow.id] = flow
-        if flow.metadata.get("fen_confirm"):
-            req.stream = False  # Buffer the JSON-RPC body so request() can inspect tools/call.
+        if flow.metadata.get("fen_confirm") or flow.metadata.get("fen_private_upload"):
+            req.stream = False  # Validate the body before any of it reaches the upstream.
         else:
             req.stream = self.body_tap(self.start_llm(flow, kind), 'request', req) if kind and not websocket else True
 
     @fail_closed
     async def request(self, flow):
+        if flow.metadata.get("fen_private_upload") and not flow.response:
+            if not private_slack_upload(flow.request):
+                self.deny(flow, "Only private Slack uploads are allowed")
+            return
         # Covers non-streamed synthetic/replayed bodies as well as normal EOF.
         capture = self.llm_calls.get(flow.id)
         if capture and capture.data['request'] is None and flow.request.raw_content:

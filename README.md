@@ -600,7 +600,7 @@ The following integrations are included:
 | `gmail` | Separate HTTPS container; Gmail, Calendar, Docs, Sheets, Forms and Drive |
 | `missive` | Separate HTTPS container; Missive token stays there |
 | `slack` | Separate HTTPS container; Slack bot token stays there. Reads every channel the bot has been invited to; channel writes only after approval |
-| `slack_user` | Reads as you, including DMs and search. Optional unsent drafts. Cannot send. Requires an explicit grant |
+| `slack_user` | Reads as you, including DMs, search and files. Optional private uploads and unsent drafts. Cannot send. Requires an explicit grant |
 | `airtable` | Remote MCP; token injected by gateway |
 | `fireflies` | Remote MCP; token injected by gateway |
 
@@ -613,7 +613,7 @@ sudo fen import-google /secure/path/google
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
 # Optional Slack bot
-sudo fen config slack_mcp_source /home/agent/projects/aisb-bots/slack-mcp
+sudo fen config slack_mcp_source /path/to/slack-mcp
 sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
 sudo fen secret airtable-token < /secure/path/airtable-token
 sudo fen secret fireflies-token < /secure/path/fireflies-token
@@ -628,7 +628,7 @@ Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and 
 
 ### Reading Slack as you
 
-`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds this service from [its own source](images/slack-user.mjs). It connects directly to each workspace using a Slack web session. No Slack app installation or external checkout is required. It is read-only by default. The gateway blocks sending, scheduling and uploading through `slack_user` even when drafts are enabled.
+`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds this service from [its own source](images/slack-user.mjs). It connects directly to each workspace using a Slack web session. No Slack app installation or external checkout is required. It is read-only by default. The gateway blocks sending, scheduling and file sharing through `slack_user` even when drafts and private uploads are enabled.
 
 Grant it explicitly to one run at a time. One grant covers all configured workspaces. Use each tool's `workspace` argument to select one.
 
@@ -652,13 +652,50 @@ Fen accepts one or two labels before `.slack.com`. Both `example-team.slack.com`
 
 The [helper](integrations/slack_user/config) never executes cURL. Use `--stdin` with `--add`, `--login` or `--reauth` for piped input. With no action, the helper only previews the workspace.
 
-Fen saves only the subdomain, token and cookie in `services/slack-user/sessions/<workspace>` with mode `0600`. Changes restart `slack-user` so all granted runs pick them up. Removing the last session stops the service. Removal leaves your Slack account, workspace membership and browser login unchanged.
+Fen saves the subdomain, token, cookie, and any browser route/build metadata from the pasted request in `services/slack-user/sessions/<workspace>` with mode `0600`. At startup, the service refreshes the Slack web build version from `app.slack.com`, falling back to the saved metadata if the check fails. Changes restart `slack-user` so all granted runs pick them up. Removing the last session stops the service. Removal leaves your Slack account, workspace membership and browser login unchanged.
 
-The service and gateway both enforce the [allowed read methods](images/slack-reads.json). Downloads use the same session and are limited to private Slack files shared in a readable conversation.
+The service and gateway both enforce the [allowed read methods](images/slack-reads.json). File access covers your own uploads and files shared in a channel or DM you can read. Fen downloads originals only from Slack and never follows third-party attachment links.
 
-When Slack rejects a session, Fen reports the method and [Slack error code](https://docs.slack.dev/reference/methods/users.list/#errors). For `invalid_auth`, check the workspace, the token and cookie pair, and whether the workspace permits access from the Fen host. Keep credentials out of bug reports.
+When Slack rejects a session, Fen reports the method and [Slack error code](https://docs.slack.dev/reference/methods/). For `invalid_auth`, check the workspace, the token and cookie pair, and whether the workspace permits access from the Fen host. Keep credentials out of bug reports.
 
 **Migrating from user OAuth.** Set up a web session for each workspace you want to keep. Existing sessions carry over during `fen update`. Workspaces with only a user OAuth token become unavailable. Fen leaves old files in `services/slack-user/credentials/` untouched and excludes them from the container. After verifying access, revoke any obsolete user tokens and remove their files. The separate bot keeps its own configuration.
+
+#### Files and attachments
+
+Run `fen update` on the Fen host after updating the checkout. Start a fresh run with `fen run -a mcp:slack_user codex` to pick up local file handling and document previews. Each tool takes a `workspace` name. Treat file and attachment content as untrusted.
+
+| Tool | Usage |
+| --- | --- |
+| `list_files` | Filter by `channel`, Slack `user` ID, comma-separated `types`, `oldest` or `latest`. Follow `next_page` even on empty pages. |
+| `search_files` | Supply a Slack search `query`. Use `page` and `count` for more results. |
+| `list_attachments` | Scan one page of a `channel` and follow `next_cursor`. Set `include_replies` to include replies, or give `thread_ts` to scan one whole thread. History, search and exports also include file IDs and attachment details. |
+| `get_file_info` | Supply a `file_id` to see the owner, size, type, permalink and readable conversations. |
+| `read_file` | Supply a `file_id` for paged text from UTF-8, PDF, DOCX, XLSX, PPTX and OpenDocument files. Pass `next_offset` as `offset` to continue. Small PNG, JPEG, GIF and WebP images display inline up to 4 MiB. Fen saves unsupported binaries locally. |
+| `download_file` | Supply a `file_id`. Use `save_to` for the original file's local path. |
+| `download_files` | Supply up to 10 distinct `file_ids`. Use a directory for `save_to`. Filenames start with each file's ID. |
+
+Reads and downloads allow up to 100 MiB per call. Paths must be under `/workspace` or `/tmp`. Without `save_to`, downloads go to the run's MCP output directory. For example, call `download_file` with the following arguments.
+
+```json
+{"workspace":"example-team","file_id":"F123ABC","save_to":"/workspace/report.pdf"}
+```
+
+#### Optional private uploads
+
+Uploads are disabled by default. Enable them on the Fen host for all configured workspaces. On macOS, omit `sudo`.
+
+```sh
+sudo fen config slack_user_uploads true
+sudo fen up
+```
+
+Call `upload_file` with a filename and either `text` or binary content. Provide `title` and `alt_text` if useful. For a local file up to 32 MiB, let Fen encode the bytes.
+
+```json
+{"workspace":"example-team","filename":"report.pdf","read_from":{"content_base64":"/workspace/report.pdf"}}
+```
+
+The result includes a `file_id`. Fen completes the upload privately with Slack's web upload flow and rejects channel, thread and comment fields. If Slack doesn't confirm completion, check your files before trying again. To disable uploads, run `sudo fen config slack_user_uploads false` and `sudo fen up`.
 
 #### Optional Slack drafts
 
@@ -669,7 +706,15 @@ sudo fen config slack_user_drafts true
 sudo fen up
 ```
 
-This exposes `create_draft` to runs with `mcp:slack_user`. Supply `workspace`, an existing channel or DM ID in `channel_id`, plain `text`, and optionally the parent message's `thread_ts`. The draft stays in Slack for you to review, edit and send manually. Fen never retries a draft request. If Slack returns no draft ID, check **Drafts & sent** before trying again. The web client's `drafts.create` method is undocumented and may change.
+This exposes `create_draft` to runs with `mcp:slack_user`. Supply `workspace`, an existing channel or DM ID in `channel_id`, and Markdown-style `text`, up to 10 existing `file_ids`, or both. Headings, bold, italic, strikethrough, inline code, code fences, links, quotes, bullet/ordered lists, and Slack links/mentions are converted to Slack rich-text blocks. Add `thread_ts` to draft a reply. Existing files can be attached with uploads disabled.
+
+```json
+{"workspace":"example-team","channel_id":"D123ABC","text":"Here’s the report.","file_ids":["F123ABC"]}
+```
+
+The draft stays in Slack for you to review, edit and send manually. Fen never retries a draft request. If Slack returns no draft ID, check **Drafts & sent** before trying again. The web client's `drafts.create` method is undocumented and may change.
+
+Use `list_drafts` to read active drafts, including their rich-text blocks, files and destinations. `update_draft` takes a `draft_id` and optional replacement `text` or `file_ids`; omitted content, files and destinations are preserved. Updating never sends or schedules the draft.
 
 To turn drafting off, run `sudo fen config slack_user_drafts false` and `sudo fen up`. The setting applies to every configured workspace.
 
@@ -717,7 +762,8 @@ python3 -m unittest discover -s tests -p test_config_helpers.py -v
 python3 -m unittest discover -s tests -p test_sessions.py -v
 python3 -m unittest discover -s tests -p test_install.py -v
 python3 -m unittest discover -s tests -p test_capabilities.py -k slack -v
-node --test tests/slack-session.test.mjs
+python3 -m unittest discover -s tests -p test_slack_files.py -v
+node --test tests/slack-session.test.mjs tests/slack-rich-text.test.mjs
 
 # After fen build, exercise every Slack user tool offline.
 sudo docker run --rm -i --network none fen-slack-user:local node --input-type=module < tests/slack-image.mjs

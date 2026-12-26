@@ -1,4 +1,5 @@
 [
-  "users.conversations", "users.list", "conversations.history",
-  "conversations.replies", "search.messages", "files.info"
+  "client.channels", "client.dms", "client.init", "search.modules.people",
+  "conversations.history", "conversations.replies", "search.modules.messages",
+  "files.info", "files.list", "search.modules.files"
 ]

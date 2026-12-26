@@ -15,7 +15,9 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 import sys
+import tempfile
 import threading
 
 CONFIG = Path('/run/fen/client.json')
@@ -44,6 +46,7 @@ class Bridge:
     def __init__(self, name, token, host='gateway', port=8081, output=Path('/workspace/.fen/mcp-output'),
                  roots=(Path('/workspace'), Path('/tmp')), write=None):
         self.name, self.token, self.host, self.port = name, token, host, port
+        self.slack_user = bool(re.fullmatch(r'slack_user(?:_[1-9])?', name))
         self.output, self.roots = output, tuple(root.resolve() for root in roots)
         self.session = self.protocol = None
         self.tools = {}  # name -> (original input properties, arguments this bridge added)
@@ -85,6 +88,9 @@ class Bridge:
             params = message.get('params') or {}
             tool = params.get('name', 'result')
             properties, added = self.tools.get(tool, ({}, {'save_to', 'read_from'}))
+            if self.slack_user and tool == 'upload_file' and not properties:
+                # A client can call a known tool without first fetching the schema.
+                properties = {'content_base64': {'contentEncoding': 'base64'}, 'text': {'type': 'string'}}
             arguments = dict(params.get('arguments') or {})
             save_to = arguments.pop('save_to', None) if 'save_to' in added else None
             read_from = arguments.pop('read_from', None) if 'read_from' in added else None
@@ -193,7 +199,10 @@ class Bridge:
                 raise ValueError(f'{name} is given both directly and in read_from')
             path = self.resolve(value, f'read_from.{name}')
             try:
-                data = path.read_bytes() if path.is_file() else None
+                data = None
+                if path.is_file():
+                    with path.open('rb') as source:
+                        data = source.read(LIMIT - total + 1)
             except OSError as error:
                 raise ValueError(f'read_from.{name}: cannot read {path}: {error.strerror}') from None
             if data is None:
@@ -221,6 +230,8 @@ class Bridge:
         return values
 
     def present(self, result, tool, save_to):
+        if self.slack_user and result.get('isError'):
+            return result  # A failed download must never overwrite the target.
         texts, files, kept = [], [], []
         for item in result.get('content') or []:
             kind = item.get('type')
@@ -233,7 +244,16 @@ class Bridge:
                 name = Path(resource.get('uri', '')).name or None
                 marked = (item.get('_meta') or {}).get('fen/save') or (resource.get('_meta') or {}).get('fen/save')
                 if 'blob' in resource:
-                    files.append((name, base64.b64decode(resource['blob']), resource.get('mimeType')))
+                    data = base64.b64decode(resource['blob'])
+                    if self.slack_user and tool == 'read_file' and not save_to:
+                        page = (item.get('_meta') or {}).get('fen/document', {})
+                        extracted = document_text(data, page)
+                        if extracted is not None:
+                            if len(texts) == 1:
+                                extracted['file'] = json.loads(texts.pop())
+                            texts.append(json.dumps(extracted, ensure_ascii=False))
+                            continue
+                    files.append((name, data, resource.get('mimeType')))
                 elif marked:
                     files.append((name, resource.get('text', '').encode(), resource.get('mimeType')))
                 else:
@@ -247,13 +267,18 @@ class Bridge:
             if not any(item.get('type') == 'resource' for item in result.get('content') or []):
                 return result
             return {**result, 'content': [{'type': 'text', 'text': body}, *kept] if texts else kept}
-        if spill and (texts or structured is not None):
+        # Slack file details are a receipt. Keep them inline so save_to names the actual file.
+        if spill and (texts or structured is not None) and not (self.slack_user and files):
             data, suffix = (json.dumps(structured, indent=2, ensure_ascii=False), '.json') \
                 if structured is not None else pretty(body)
             files.insert(0, (tool + suffix, data.encode(), None))
             texts = []
         paths = self.store(files, tool, save_to)
-        receipts = [receipt(path, data) for (_, data, _), path in zip(files, paths)]
+        if self.slack_user and tool in ('download_file', 'download_files'):
+            # A download may be a very large text file. Only read_file should preview its contents.
+            receipts = [f'Saved {len(data)} bytes to {path}' for (_, data, _), path in zip(files, paths)]
+        else:
+            receipts = [receipt(path, data) for (_, data, _), path in zip(files, paths)]
         content = [{'type': 'text', 'text': text} for text in texts]
         content.append({'type': 'text', 'text': '\n\n'.join(receipts)})
         reshaped = {k: v for k, v in result.items() if k != 'structuredContent'}
@@ -267,17 +292,25 @@ class Bridge:
                 unnamed += 1
                 name = f'{tool}-{unnamed}' + (mimetypes.guess_extension(mime or '') or '.bin')
             names.append(safe(name))
-        if save_to is not None and len(files) == 1 and not save_to.is_dir():
+        batch = self.slack_user and tool == 'download_files'
+        if save_to is not None and len(files) == 1 and not save_to.is_dir() and not batch:
             targets = [save_to]
         elif save_to is not None:
             targets = [save_to / name for name in names]
         else:
-            directory = self.output / safe(self.name)
-            if not (self.output / '.gitignore').exists():
+            output = self.resolve(str(self.output), 'download directory') if self.slack_user else self.output
+            directory = output / safe(self.name)
+            if not (output / '.gitignore').exists():
                 # Keep saved results out of the project's version control.
-                self.output.mkdir(parents=True, exist_ok=True)
-                (self.output / '.gitignore').write_text('*\n')
+                output.mkdir(parents=True, exist_ok=True)
+                try:
+                    with (output / '.gitignore').open('x') as ignore:
+                        ignore.write('*\n')
+                except FileExistsError:
+                    pass
             targets = [directory / f'{stamp}-{name}' for name in names]
+        if self.slack_user:
+            targets = [self.resolve(str(target), 'download target') for target in targets]
         paths = []
         for target, (_, data, _) in zip(targets, files):
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -286,6 +319,31 @@ class Bridge:
             target.write_bytes(data)
             paths.append(target)
         return paths
+
+
+def document_text(data, page):
+    """Read documents in a bounded agent process. Fall back to the original on any parser failure."""
+    if data.startswith(b'%PDF-'):
+        kind = 'pdf'
+    elif data.startswith(b'PK\x03\x04'):
+        kind = 'office'
+    else:
+        return None
+    helper = Path(__file__).with_name('slack_documents.py')
+    try:
+        with tempfile.TemporaryFile() as output:
+            subprocess.run([sys.executable, '-I', str(helper), kind], input=data,
+                           stdout=output, stderr=subprocess.DEVNULL, timeout=12, check=True)
+            output.seek(0)
+            text = output.read().decode('utf-8')
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if not text.strip():
+        return None
+    offset, limit = page.get('offset', 0), page.get('limit', 12000)
+    end = offset + limit
+    return {'text': text[offset:end], 'offset': offset, 'length': len(text),
+            'next_offset': end if end < len(text) else None, 'preview_only': False}
 
 
 def events(response):

@@ -11,7 +11,7 @@ ARG AGY_SHA512_ARM64
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git gh curl wget vim-tiny build-essential python3 python3-venv procps \
-    ca-certificates openssh-client ripgrep less jq sudo \
+    ca-certificates openssh-client ripgrep less jq sudo poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN usermod -l "$AGENT" -d "/home/$AGENT" -m node \
     && groupmod -n "$AGENT" node \
@@ -45,6 +45,7 @@ COPY --chmod=755 github.py /usr/local/bin/gh
 COPY mcp.py /usr/local/lib/fen/mcp.py
 COPY mcp_stdio.py /usr/local/lib/fen/mcp_stdio.py
 COPY mcp_http.py /usr/local/lib/fen/mcp_http.py
+COPY slack_documents.py /usr/local/lib/fen/slack_documents.py
 COPY ssh_proxy.py /usr/local/lib/fen/ssh_proxy.py
 # SSH reaches only hosts granted with ssh:NAME, through the gateway, checked
 # against host keys Fen pinned. /run/fen/ssh_config holds each grant's Host

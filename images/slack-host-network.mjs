@@ -3,7 +3,7 @@ import {readFileSync} from 'node:fs';
 import {createHash, timingSafeEqual} from 'node:crypto';
 import {StreamableHTTPServerTransport} from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 
-export function serveSlack(createServer) {
+export function serveSlack(createServer, maxRequestBytes = 4 * 1024 * 1024) {
   const log = event => console.error(JSON.stringify({time:new Date().toISOString(), event:'slack_read', ...event}));
   const digest = value => createHash('sha256').update(value).digest();
   const expected = digest('Bearer ' + readFileSync('/auth/mcp-key','utf8').trim());
@@ -18,7 +18,7 @@ export function serveSlack(createServer) {
       let size=0; const chunks=[];
       for await (const chunk of req) {
         size+=chunk.length;
-        if(size > 4*1024*1024) {reply(res,413); return;}
+        if(size > maxRequestBytes) {reply(res,413); return;}
         chunks.push(chunk);
       }
       const body=JSON.parse(Buffer.concat(chunks).toString());

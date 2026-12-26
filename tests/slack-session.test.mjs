@@ -5,7 +5,8 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {loadSessions} from '../images/slack-session.mjs';
 
-const session = {subdomain: 'example-team', token: 'xoxc-fake', cookie: 'xoxd-fake%2B%2F%3D'};
+const session = {subdomain: 'example-team', token: 'xoxc-fake', cookie: 'xoxd-fake%2B%2F%3D',
+  route: 'TEXAMPLE123', version_ts: '1797966456'};
 const history = 'conversations.history';
 const page = {ok: true, messages: [{text: 'sample'}], response_metadata: {next_cursor: 'next'}};
 
@@ -34,30 +35,72 @@ test('reads go straight to a workspace as a single multipart POST', async t => {
   assert.equal(calls.length, 1);
   const [request] = calls;
   assert.equal(request.method, 'POST');
-  assert.equal(request.url, 'https://example-team.slack.com/api/conversations.history');
+  const url = new URL(request.url);
+  assert.equal(url.origin + url.pathname, 'https://example-team.slack.com/api/conversations.history');
+  assert.deepEqual([...url.searchParams.keys()], ['_x_id', '_x_gantry', '_x_desktop_ia', '_x_ia_version', '_x_csid',
+    'slack_route', '_x_version_ts', '_x_foreground', '_x_fg_v2', '_x_fg_src', '_x_fg_chk', '_x_frontend_build_type', 'fp', '_x_num_retries']);
+  assert.match(url.searchParams.get('_x_id'), /^[0-9a-f]{8}-\d+\.\d{3}$/);
+  assert.match(url.searchParams.get('_x_csid'), /^[A-Za-z0-9_-]{12}$/);
+  assert.match(url.searchParams.get('fp'), /^[0-9a-f]{2}$/);
+  for (const [key, value] of Object.entries({_x_gantry: 'true', _x_desktop_ia: '4', _x_ia_version: 'ia4',
+    slack_route: session.route, _x_version_ts: session.version_ts, _x_foreground: 'true', _x_fg_v2: 'true', _x_fg_src: 'focus_event',
+    _x_fg_chk: '001101000', _x_frontend_build_type: 'current', _x_num_retries: '0'})) {
+    assert.equal(url.searchParams.get(key), value);
+  }
   assert.equal(request.redirect, 'error');
   assert.equal(request.headers.get('authorization'), null);
   assert.equal(request.headers.get('cookie'), 'd=' + session.cookie);
   assert.equal(request.headers.get('origin'), 'https://app.slack.com');
-  assert.match(request.headers.get('content-type'), /^multipart\/form-data; boundary=/);
-  assert.deepEqual(Object.fromEntries(await request.formData()), {
-    channel: 'C123', token: session.token, cursor: 'page/2=', inclusive: 'false', limit: '28', latest: '123.000001',
+  assert.equal(request.headers.get('user-agent'), 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:161.0) Gecko/20100101 Firefox/161.0');
+  assert.equal(request.headers.get('sec-fetch-dest'), 'empty');
+  assert.equal(request.headers.get('sec-fetch-mode'), 'cors');
+  assert.equal(request.headers.get('sec-fetch-site'), 'same-site');
+  assert.equal(request.headers.get('connection'), 'keep-alive');
+  assert.equal(request.headers.get('alt-used'), 'example-team.slack.com');
+  assert.equal(request.headers.get('priority'), null);
+  assert.equal(request.headers.get('te'), 'trailers');
+  const contentType = request.headers.get('content-type');
+  assert.match(contentType, /^multipart\/form-data; boundary=----geckoformboundary[0-9a-f]{32}$/);
+  const fields = {
+    token: session.token, channel: 'C123', cursor: 'page/2=', inclusive: 'false', limit: '28', latest: '123.000001',
+    _x_reason: 'message-pane/requestHistory', _x_mode: 'online', _x_app_name: 'client', _x_sonic: 'true',
+  };
+  const boundary = contentType.split('boundary=')[1];
+  const expected = Object.entries(fields).map(([key, value]) =>
+    `--${boundary}\r\nContent-Disposition: form-data; name="${key}"\r\n\r\n${value}\r\n`).join('') + `--${boundary}--\r\n`;
+  assert.equal(await request.clone().text(), expected);
+  assert.deepEqual(Object.fromEntries(await request.formData()), fields);
+});
+
+test('startup version refresh updates subsequent request metadata', async t => {
+  const api = client(t), urls = [];
+  t.mock.method(globalThis, 'fetch', async (...args) => {
+    const request = new Request(...args);
+    if (request.url === 'https://app.slack.com/client/TEXAMPLE123') {
+      return new Response('<html data-version-ts="1798076254">');
+    }
+    urls.push(request.url);
+    return Response.json(page);
   });
+  await api.refreshVersion();
+  await api.read(history);
+  assert.equal(new URL(urls[0]).searchParams.get('_x_version_ts'), '1798076254');
 });
 
 test('two-label workspace requests keep both labels in the Slack host', async t => {
   const dir = directory(t);
   const origins = [];
   t.mock.method(globalThis, 'fetch', async url => {
-    origins.push(url);
+    const target = new URL(url);
+    origins.push(target.origin + target.pathname);
     return Response.json(page);
   });
-  for (const subdomain of ['mats-research.enterprise', 'example.region-2']) {
+  for (const subdomain of ['example-team.enterprise', 'example.region-2']) {
     const name = subdomain.split('.')[0];
     writeFileSync(join(dir, name), JSON.stringify({...session, subdomain}), {mode: 0o600});
     await loadSessions(dir).get(name).read(history);
   }
-  assert.deepEqual(origins, ['https://mats-research.enterprise.slack.com/api/conversations.history',
+  assert.deepEqual(origins, ['https://example-team.enterprise.slack.com/api/conversations.history',
     'https://example.region-2.slack.com/api/conversations.history']);
 });
 
@@ -88,8 +131,8 @@ test('session errors identify the method and exact reason without leaking Slack 
     const mock = t.mock.method(globalThis, 'fetch', async () => Response.json({
       ok: false, error, detail: session.token, response_metadata: {messages: [session.cookie]},
     }));
-    await assert.rejects(api.read('users.list'), e => {
-      assert.ok(e.message.includes(`users.list failed (${error})`));
+    await assert.rejects(api.read('search.modules.people'), e => {
+      assert.ok(e.message.includes(`search.modules.people failed (${error})`));
       assert.doesNotMatch(e.message, /xox/);
       return true;
     });
@@ -113,7 +156,7 @@ test('the read client rejects all other API methods and destinations', async t =
   const api = client(t);
   const mock = t.mock.method(globalThis, 'fetch', assert.fail);
   for (const method of ['chat.postMessage', 'chat.scheduleMessage', 'chat.postEphemeral', 'chat.update',
-    'files.upload', 'conversations.join', 'drafts.create', 'drafts.send', 'unknown', 'conversations.history?x=1',
+    'files.upload', 'files.getUploadURL', 'files.completeUpload', 'conversations.join', 'drafts.create', 'drafts.send', 'unknown', 'conversations.history?x=1',
     'https://hooks.slack.com/services/example', '../chat.postMessage']) {
     await assert.rejects(api.read(method), /not allowed/);
   }
@@ -132,14 +175,16 @@ test('only private Slack files get session credentials, with no redirects and a 
     'https://files.slack.com.evil.test/files-pri/test', url + '/../../../../send']) {
     await assert.rejects(api.download({url_private: bad}), /Invalid/);
   }
-  await assert.rejects(api.download({url_private: url, size: 104857601}), /100 MB/);
+  await assert.rejects(api.download({url_private: url, size: 104857601}), /100 MiB/);
+  await assert.rejects(api.download({url_private: url, size: 6}, 5), /100 MiB/);
   assert.equal(calls.length, 0);
-  assert.equal(await api.download({url_private: url, size: 6}), Buffer.from('report').toString('base64'));
+  assert.deepEqual(await api.download({url_private: url, size: 6}), Buffer.from('report'));
   assert.equal(calls[0].url, url);
   assert.equal(calls[0].method, 'GET');
   assert.equal(calls[0].headers.get('authorization'), 'Bearer ' + session.token);
   assert.equal(calls[0].headers.get('cookie'), 'd=' + session.cookie);
   assert.equal(calls[0].redirect, 'error');
+  await assert.rejects(api.download({url_private: url}, 5), /100 MiB/);
   await assert.rejects(api.download({url_private: url, size: 99}), /size mismatch/);
 });
 
@@ -188,8 +233,9 @@ test('missing, malformed or public sessions fail without printing secrets', t =>
   assert.throws(() => loadSessions(dir), /Configure a workspace/);
   const path = join(dir, 'test');
   for (const data of ['bad xoxc-fake', JSON.stringify({...session, subdomain: 'example.test/path'}),
-    JSON.stringify({...session, token: 'xoxc-placeholder'}),
-    JSON.stringify({...session, cookie: 'xoxd-bad; other=value'}), JSON.stringify({...session, token: 'xoxp-test'})]) {
+    JSON.stringify({...session, token: 'xoxc-placeholder'}), JSON.stringify({...session, route: 'invalid'}),
+    JSON.stringify({...session, version_ts: 'latest'}), JSON.stringify({...session, cookie: 'xoxd-bad; other=value'}),
+    JSON.stringify({...session, token: 'xoxp-test'})]) {
     writeFileSync(path, data, {mode: 0o600});
     assert.throws(() => loadSessions(dir), e => /Invalid Slack session/.test(e.message) && !e.message.includes('xox'));
   }

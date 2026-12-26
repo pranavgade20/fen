@@ -53,7 +53,12 @@ def session_from_curl(curl, subdomain):
     host = f"{subdomain}.slack.com"
     if url.scheme != "https" or url.netloc.lower() not in (host, host + ":443"):
         raise ValueError("Expected a Slack workspace HTTPS URL.")
-    tokens = set(parse_qs(url.query, keep_blank_values=True).get("token", []))
+    query = parse_qs(url.query, keep_blank_values=True)
+    tokens = set(query.get("token", []))
+    routes = set(query.get("slack_route", []))
+    versions = set(query.get("_x_version_ts", []))
+    if len(routes) > 1 or len(versions) > 1:
+        raise ValueError("Expected one Slack browser route and build version.")
     cookies = set()
     for word in words:
         if word in ("--compressed", "--globoff", "--http2", "--http1.1", "-s", "--silent"):
@@ -87,7 +92,12 @@ def session_from_curl(curl, subdomain):
     for label, values in (("session token", tokens), ("d cookie", cookies)):
         if len(values) != 1:
             raise ValueError(f"Expected one {label}. Paste the complete Slack request.")
-    session = json.dumps({"subdomain": subdomain, "token": tokens.pop(), "cookie": cookies.pop()})
+    data = {"subdomain": subdomain, "token": tokens.pop(), "cookie": cookies.pop()}
+    if routes:
+        data["route"] = routes.pop()
+    if versions:
+        data["version_ts"] = versions.pop()
+    session = json.dumps(data)
     try:
         SESSION["parse"](session)
     except ValueError:
