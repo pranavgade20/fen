@@ -248,7 +248,7 @@ module['main']()
                 browser.assert_not_called()
                 fen.patch_agent(RUN, [('add', 'mcp:playwright')])
                 browser.assert_called_once()
-                fen.patch_agent(RUN, [('drop', 'mcp:openaiDeveloperDocs')])
+                fen.patch_agent(RUN, [('drop', 'mcp:gmail')])
                 browser.assert_called_once()  # unrelated patches keep the running browser
                 fen.patch_agent(RUN, [('drop', 'mcp:playwright')])
                 browser.return_value.close.assert_called_once()

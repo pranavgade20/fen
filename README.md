@@ -136,7 +136,7 @@ Flags are repeatable and applied in order. `-a` means `--add`, and `-d` means
 current set, while `run` and `manage` start from the default set.
 
 * `mcp:NAME`: enable or disable a configured MCP. Built-in names are `playwright`,
-  `openaiDeveloperDocs`, `gmail`, `missive`, `slack`, `slack_user`, `airtable`, and `fireflies`.
+  `gmail`, `missive`, `slack`, `slack_user`, `airtable`, and `fireflies`.
   Select integrations at install time or with `fen update --select`. New runs
   include the selected integrations once configured, except `slack_user`,
   which must always be added explicitly. Adding an MCP does not provision credentials or start services;
@@ -398,8 +398,9 @@ The installer builds locally. Review it before running it on a trusted host.
 git clone https://github.com/pranavgade20/fen.git && bash fen/install.sh
 ```
 
-The checklist initially selects all agents, Playwright and OpenAI developer
-docs. In basic terminals, type numbers separated by spaces to toggle items,
+The checklist initially selects all agents, Playwright and Google Workspace.
+Google Workspace stays inactive until you [import credentials](#mcps).
+In basic terminals, type numbers separated by spaces to toggle items,
 then press Enter on a blank line. With no terminal, a fresh install uses the
 defaults. For a scripted install, choose one of these commands from the checkout.
 
@@ -613,7 +614,6 @@ The following integrations are included:
 | MCP | Runtime / credentials |
 | --- | --- |
 | `playwright` | Dedicated browser per invocation; no shared browser profile |
-| `openaiDeveloperDocs` | Remote public endpoint |
 | `gmail` | Separate HTTPS container; Gmail, Calendar, Docs, Sheets, Forms and Drive |
 | `missive` | Separate HTTPS container; Missive token stays there |
 | `slack` | Separate HTTPS container; Slack bot token stays there. Reads every channel the bot has been invited to; channel writes only after approval |
@@ -622,7 +622,7 @@ The following integrations are included:
 | `fireflies` | Remote MCP; token injected by gateway |
 
 Choose integrations at install time or with `fen update --select`.
-Playwright and OpenAI docs need no credentials. For the other integrations,
+Playwright needs no credentials. For the other integrations,
 transfer credentials directly to the host, outside the repo. Run the relevant
 commands below, omitting `sudo` on macOS.
 

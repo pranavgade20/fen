@@ -4,10 +4,18 @@
     "service": "browser",
     "default": true
   },
-  "openaiDeveloperDocs": {
-    "label": "OpenAI developer docs",
+  "gmail": {
+    "label": "Google Workspace (Gmail, Drive, Docs and more)",
+    "service": "gmail",
     "default": true,
-    "host": "developers.openai.com"
+    "source": "vendor/gsuite-mcp",
+    "credential": "services/gmail/google/token.json",
+    "setup": "fen import-google /path/to/google",
+    "address": 3,
+    "domains": [
+      "googleapis.com",
+      "accounts.google.com"
+    ]
   },
   "slack_user": {
     "label": "Slack as you (web session, explicit per-run grant)",
@@ -26,18 +34,6 @@
     "address": 6,
     "domains": [
       "slack.com"
-    ]
-  },
-  "gmail": {
-    "label": "Google Workspace (Gmail, Drive, Docs and more)",
-    "service": "gmail",
-    "source": "vendor/gsuite-mcp",
-    "credential": "services/gmail/google/token.json",
-    "setup": "fen import-google /path/to/google",
-    "address": 3,
-    "domains": [
-      "googleapis.com",
-      "accounts.google.com"
     ]
   },
   "missive": {

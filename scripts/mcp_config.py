@@ -11,8 +11,8 @@ import tempfile
 from urllib.parse import urlsplit
 
 NAME = re.compile(r'[A-Za-z][A-Za-z0-9_-]{0,63}')
-RESERVED = {'fen', 'fen_agents', 'playwright', 'openaiDeveloperDocs',
-            'airtable', 'fireflies', 'gmail', 'missive', 'slack', 'slack_user'}
+CATALOG = Path(__file__).resolve().parents[1] / 'integrations/catalog.json'
+RESERVED = {'fen', 'fen_agents', *json.loads(CATALOG.read_text())}
 LIMIT = 1024 * 1024
 
 

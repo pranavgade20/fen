@@ -216,12 +216,13 @@ def selection(args, settings):
     if args.defaults:
         return list(CATALOG["DEFAULTS"])
     # Older installations built every integration, including those awaiting credentials.
-    initial = settings.get("components", list(CATALOG["COMPONENTS"]) if settings else CATALOG["DEFAULTS"])
+    fallback = CATALOG["COMPONENTS"] if settings else CATALOG["DEFAULTS"]
+    initial = CATALOG["restore_components"](settings.get("components", fallback))
     if args.select or (not args.update and sys.stdin.isatty()):
         if not sys.stdin.isatty():
             raise ValueError("Use --components with a comma-separated list without a terminal")
         return CATALOG["choose"](initial)
-    return CATALOG["validate"](initial)
+    return initial
 
 
 def install(args):

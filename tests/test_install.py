@@ -157,18 +157,25 @@ class InstallTests(unittest.TestCase):
         self.assertFalse((self.source / "vendor/gsuite-mcp").exists())
 
     def test_interactive_selection_and_legacy_defaults(self):
+        defaults = [*installer.CATALOG["AGENTS"], "playwright", "gmail"]
+        self.assertEqual(installer.selection(self.args(), {}), defaults)
         with patch.object(sys.stdin, "isatty", return_value=True), \
-                patch.dict(installer.CATALOG, choose=lambda selected: selected + ["gmail"]):
-            self.assertIn("gmail", installer.selection(self.args(), {}))
-            self.assertNotIn("gmail", installer.selection(self.args(defaults=True), {}))
-            self.assertEqual(installer.selection(self.args(update=True, select=True), {"components": ["codex"]}),
-                             ["codex", "gmail"])
+                patch.dict(installer.CATALOG, choose=lambda selected: [n for n in selected if n != "gmail"]):
+            self.assertEqual(installer.selection(self.args(), {}), defaults[:-1])
+            self.assertEqual(installer.selection(self.args(defaults=True), {}), defaults)
+            self.assertEqual(installer.selection(self.args(update=True, select=True), {"components": ["codex", "gmail"]}),
+                             ["codex"])
         legacy = installer.selection(self.args(update=True), self.settings())
         self.assertIn("missive", legacy)
         self.assertIn("slack_user", legacy)
-        for components in ("gmail", "", "codex,unknown"):
+        for components in ("gmail", "", "codex,unknown", "codex,openaiDeveloperDocs"):
             with self.assertRaises(ValueError):
                 installer.selection(self.args(components=components), {})
+
+    def test_update_removes_retired_docs_without_changing_google_choice(self):
+        for selected in (["codex", "playwright"], ["claude", "gmail"]):
+            settings = self.settings(components=selected + ["openaiDeveloperDocs"])
+            self.assertEqual(installer.selection(self.args(update=True), settings), selected)
 
     @LINUX_ONLY
     def test_operator_is_invoking_user_even_when_uid_is_not_1000(self):

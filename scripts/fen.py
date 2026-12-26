@@ -1767,7 +1767,8 @@ def init(args):
             raise ValueError("The operator UID changed. Restore the original account before updating.")
         CFG.update(uid=user.pw_uid, gid=user.pw_gid)
     if args.components is not None:
-        CFG["components"] = CATALOG["parse_components"](args.components)
+        # During an upgrade the previous installer passes its saved selection to the new controller.
+        CFG["components"] = CATALOG["parse_components"](args.components, saved=True)
     atomic(SETTINGS, CFG)
     # The interactive launcher runs unprivileged and cannot read host.json.
     atomic(ROOT / "components.json", CFG.get("components", list(CATALOG["COMPONENTS"])), 0o644)

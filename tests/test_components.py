@@ -47,7 +47,7 @@ class ComponentTests(unittest.TestCase):
                 patch.object(fen, "CFG", {"components": ["codex", "gmail", "fireflies", "slack_user"]}), \
                 patch.object(fen, "MACOS", False), patch.object(fen, "install_firewall"), \
                 patch.object(fen, "custom_mcps", return_value={}), patch.object(fen, "compose") as compose:
-            self.assertEqual(fen.build_services(), ["gateway", "codex", "slack-user", "gmail"])
+            self.assertEqual(fen.build_services(), ["gateway", "codex", "gmail", "slack-user"])
             self.assertEqual(fen.enabled_mcps(), [])
             for key in ("gmail", "missive", "airtable", "fireflies"):
                 path = Path(tmp) / catalog.INTEGRATIONS[key]["credential"]
@@ -84,7 +84,8 @@ class ComponentTests(unittest.TestCase):
                     patch.object(fen.pwd, "getpwnam", return_value=argparse.Namespace(
                         pw_uid=os.getuid() if mac else 1201, pw_gid=2302, pw_dir=tmp)):
                 args = argparse.Namespace(user="operator", prefix="172.30.90", egress_prefix="172.30.91",
-                                          state=Path(tmp) / "state", blocked_network=[], components="claude,playwright")
+                                          state=Path(tmp) / "state", blocked_network=[],
+                                          components="claude,playwright,openaiDeveloperDocs")
                 real_atomic = fen.atomic
 
                 def write(path, *args, **kw):

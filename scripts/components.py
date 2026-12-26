@@ -17,10 +17,16 @@ def validate(names):
     return [name for name in COMPONENTS if name in names]
 
 
-def parse_components(value):
+def restore_components(names):
+    """Discard retired integrations without enabling new defaults on existing hosts."""
+    return validate([name for name in names if name != "openaiDeveloperDocs"])
+
+
+def parse_components(value, *, saved=False):
     if value == "all":
         return list(COMPONENTS)
-    return validate([item.strip() for item in value.split(",")])
+    names = [item.strip() for item in value.split(",")]
+    return restore_components(names) if saved else validate(names)
 
 
 def choose(initial):
