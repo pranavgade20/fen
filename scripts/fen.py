@@ -1030,6 +1030,14 @@ def write_client_config(record):
             toml.append(key + ' = ' + value)
         toml.append('')
     atomic(directory / "mcp.toml", "\n".join(toml) + "\n", 0o644)
+    # OpenCode loads this through OPENCODE_CONFIG (images/entrypoint.py), over its shared global config.
+    # The container is the boundary, so every permission is allowed, like the other agents' skip flags.
+    opencode = {"autoupdate": False, "permission": "allow",
+                "mcp": {name: {"type": "local", "command": [entry["command"], *entry["args"]], "enabled": entry["enabled"]}
+                        for name, entry in toml_servers.items()}}
+    if record.get('manager'):
+        opencode["instructions"] = ["/usr/local/share/fen-manager.txt"]
+    atomic(directory / "opencode.json", opencode, 0o644)
 
 
 def docker_relay(record):
@@ -1414,7 +1422,7 @@ def compose(*args, **kw):
     return command(*compose_args(*args), **kw)
 
 
-AGENT_CLIS = {"codex": "@openai/codex", "claude": "@anthropic-ai/claude-code"}
+AGENT_CLIS = {"codex": "@openai/codex", "claude": "@anthropic-ai/claude-code", "opencode": "opencode-ai"}
 
 
 def latest_cli_versions():
@@ -1835,7 +1843,7 @@ def validate_workspace(path, home, uid):
     path, home = Path(path).resolve(strict=True), Path(home).resolve(strict=True)
     forbidden = [home, Path("/"), ROOT, STATE, home / ".ssh", home / '.fen',
                  *(home / n for n in (".codex-docker", ".npm-codex-docker", ".claude-docker", ".antigravity-docker",
-                                    ".fen-accounts", ".fen-home"))]
+                                    ".opencode-docker", ".fen-accounts", ".fen-home"))]
     if path == home or home.is_relative_to(path):
         raise ValueError(f"Fen mounts the current directory into the agent, and {path} would expose your "
                          "whole home directory. cd into a project first, e.g. cd ~/projects/my-app && fen run codex")
@@ -2026,7 +2034,7 @@ def prepare_login_dirs():
 import os, pathlib, stat, sys
 home=pathlib.Path(sys.argv[1])
 os.umask(0o077)
-for name in ('.codex-docker','.npm-codex-docker','.claude-docker','.antigravity-docker'):
+for name in ('.codex-docker','.npm-codex-docker','.claude-docker','.antigravity-docker','.opencode-docker'):
     p=home/name
     p.mkdir(exist_ok=True,mode=0o700)
     if not stat.S_ISDIR(p.lstat().st_mode):raise SystemExit('Login mount cannot be a symlink')
@@ -2052,6 +2060,12 @@ for name in ('.claude','.claude-shared','.codex','.npm','.gemini'):
     p=h/name
     if not os.path.lexists(p):p.mkdir(mode=0o700)
     if not stat.S_ISDIR(p.lstat().st_mode):raise SystemExit(f'.fen-home/{name} must be a directory')
+# OpenCode's data directory (provider logins and sessions) is the .opencode-docker mount.
+p=h
+for name in ('.local','share','opencode'):
+    p=p/name
+    if not os.path.lexists(p):p.mkdir(mode=0o700)
+    if not stat.S_ISDIR(p.lstat().st_mode):raise SystemExit('.fen-home/.local/share/opencode must be a directory')
 p=h/'.claude.json'
 if not os.path.lexists(p):os.close(os.open(p,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600))
 if not stat.S_ISREG(p.lstat().st_mode):raise SystemExit('.fen-home/.claude.json must be a regular file')
@@ -2562,7 +2576,8 @@ def main(argv=None):
         p.add_argument("--auto", action="store_true", help="Claude: auto permission mode; Antigravity: its own permission prompts (e.g. over `agy acp`). Instead of skipping permission checks")
         p.add_argument("--approver", type=Path, help="With --auto: a Unix socket that decides permission prompts (see docs/events-and-control.md)")
         # Antigravity has no documented way to add the manager instructions, so it can't manage.
-        p.add_argument("tool", choices=["claude", "codex", "antigravity"] if name == "run" else ["claude", "codex"])
+        p.add_argument("tool", choices=["claude", "codex", "opencode", "antigravity"] if name == "run"
+                       else ["claude", "codex", "opencode"])
         p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("ls", help="List active agents")
     p.add_argument("--json", action="store_true")

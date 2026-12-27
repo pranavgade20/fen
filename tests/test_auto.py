@@ -96,7 +96,8 @@ class EntrypointTests(unittest.TestCase):
         def read_text(path, *a, **k):
             return real(directory / "client.json") if str(path) == "/run/fen/client.json" else real(path, *a, **k)
         with patch.dict(os.environ, {"FEN_AGENT": agent}), patch.object(Path, "read_text", read_text), \
-                patch.object(os, "execvp") as execvp, patch.object(sys, "argv", ["entrypoint", "-p", "hi"]):
+                patch.object(os, "execvp", side_effect=lambda *a: setattr(self, "env", dict(os.environ))) as execvp, \
+                patch.object(sys, "argv", ["entrypoint", "-p", "hi"]):
             runpy.run_path(str(ROOT / "images/entrypoint.py"))
         return execvp.call_args.args[1]
 
@@ -110,6 +111,10 @@ class EntrypointTests(unittest.TestCase):
     def test_antigravity_auto_keeps_its_own_prompts(self):
         self.assertEqual(self.command({"auto": True}, "antigravity"), ["agy", "-p", "hi"])
         self.assertEqual(self.command({}, "antigravity"), ["agy", "--dangerously-skip-permissions", "-p", "hi"])
+
+    def test_opencode_reads_the_run_config(self):
+        self.assertEqual(self.command({"manager": True}, "opencode"), ["opencode", "-p", "hi"])
+        self.assertEqual(self.env["OPENCODE_CONFIG"], "/run/fen/opencode.json")
 
     def test_settings_register_the_permission_hook(self):
         settings = json.loads((ROOT / "images/auto-settings.json").read_text())

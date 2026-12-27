@@ -1,6 +1,6 @@
 # Fen
 
-Disposable Claude Code, Codex and Antigravity CLI containers, with an optional browser per run and a shared, audited HTTP(S) gateway.
+Disposable Claude Code, Codex, OpenCode and Antigravity CLI containers, with an optional browser per run and a shared, audited HTTP(S) gateway.
 
 ## Quick start
 
@@ -21,6 +21,7 @@ From a project directory, start one of the agents you selected. Use your own
 cd ~/projects/my-project
 fen run codex
 fen run claude
+fen run opencode
 fen run antigravity
 ```
 
@@ -197,7 +198,8 @@ credential for subsequent commands. Neither drop reverses completed host
 actions or revokes credentials an agent has already copied.
 
 Fen generates `/run/fen/mcp.toml` for Codex and `/run/fen/mcp.json` for Claude
-and Antigravity (whose `~/.gemini/config/mcp_config.json` is a link to it)
+and Antigravity (whose `~/.gemini/config/mcp_config.json` is a link to it), and
+`/run/fen/opencode.json` for OpenCode (loaded through `OPENCODE_CONFIG`)
 without rewriting shared login configuration. Drops revoke gateway access,
 including existing MCP streams. Clients can cache their initial tool catalog,
 so a small `fen` MCP is always available: its `list_tools` and `call_tool` tools
@@ -220,11 +222,12 @@ outside the disposable container.
 
 | Host path | Container path |
 | --- | --- |
-| `~/.fen-home` | `/home/codex`, `/home/claude`, `/home/antigravity` (shared by every run; the mounts below sit inside it) |
+| `~/.fen-home` | `/home/codex`, `/home/claude`, `/home/opencode`, `/home/antigravity` (shared by every run; the mounts below sit inside it) |
 | `~/.codex-docker` | `/home/codex/.codex` |
 | `~/.npm-codex-docker` | `/home/codex/.npm` |
 | `~/.claude-docker.json` | `/home/claude/.claude.json` |
 | `~/.claude-docker` | `/home/claude/.claude` |
+| `~/.opencode-docker` | `/home/opencode/.local/share/opencode` (provider logins and sessions) |
 | `~/.antigravity-docker` | `/home/antigravity/.gemini` |
 | Current project directory | `/workspace` |
 
@@ -455,6 +458,9 @@ fen run codex
 fen run claude auth login
 fen run claude
 
+fen run opencode auth login  # Pick a provider; for Kimi, Moonshot AI (API key) or OpenCode Zen
+fen run opencode -m moonshotai/kimi-k3.1-pro   # `fen run opencode models` lists the rest
+
 fen run antigravity          # Sign in from the first interactive run (remote OAuth: open the link, paste the code)
 ```
 
@@ -468,6 +474,15 @@ Google documents that `agy` keeps its sign-in in the OS keyring (Secret Service 
 lacks. If sign-in does not persist across runs, the documented alternative is a Gemini API key (`"modelProvider":
 "gemini"` in `~/.antigravity-docker/antigravity-cli/settings.json` plus `GEMINI_API_KEY`), which Fen does not pass
 into containers yet.
+
+OpenCode (`opencode-ai` on npm) runs any provider OpenCode supports, which is how Fen runs Kimi. Provider logins
+(`~/.local/share/opencode/auth.json`) persist in `~/.opencode-docker`; settings such as a default `model` can go in
+`~/.fen-home/.config/opencode/opencode.json`. Fen's per-run `/run/fen/opencode.json` sits above that file and holds
+the run's MCPs, `"permission": "allow"` (the container is the boundary) and, for `fen manage opencode`, the manager
+instructions. A project's own `opencode.json` still applies on top. Headless runs: `fen run opencode run '...'`.
+`--auto`, `--approver` and `--account` are not supported. Kimi traffic goes through the gateway like any other
+HTTPS request, but model capture only parses the OpenAI and Anthropic hosts, so Kimi calls are logged as network
+requests without captured model output.
 
 Claude runs skip permission checks by default (the container is the boundary). `fen run --auto claude` uses Claude's [auto mode](https://code.claude.com/docs/en/permission-modes.md) instead: its classifier approves routine actions, and anything it would ask about goes to a PermissionRequest hook. Without an approver you get Claude's normal prompt (in `-p` runs, a denial). With `--approver SOCKET`, Fen forwards each prompt to that Unix socket (owned by you) and applies its answer; see [the approver protocol](docs/events-and-control.md#permission-approver).
 

@@ -26,6 +26,11 @@ elif tool == 'antigravity':
     # --auto keeps Antigravity's own permission prompts, for a client that answers them (`agy acp` sends them as
     # session/request_permission). Headless -p runs can't answer them and deny instead.
     command = ['agy'] if config.get('auto') else ['agy', '--dangerously-skip-permissions']
+elif tool == 'opencode':
+    # MCPs, allowed permissions and manager instructions come from the run's config (scripts/fen.py
+    # write_client_config), layered over ~/.config/opencode without rewriting it.
+    os.environ['OPENCODE_CONFIG'] = '/run/fen/opencode.json'
+    command = ['opencode']
 else:
     # --mcp-config is variadic. A following boolean option must terminate it
     # before positional prompts or subcommands such as "auth login".
@@ -34,7 +39,7 @@ else:
     permissions = (['--permission-mode', 'auto', '--settings', '/usr/local/share/fen-auto-settings.json']
                    if config.get('auto') else ['--dangerously-skip-permissions'])
     command = ['claude', *permissions, '--mcp-config', '/run/fen/mcp.json', '--strict-mcp-config']
-if config.get('manager'):
+if config.get('manager') and tool != 'opencode':
     instructions = Path('/usr/local/share/fen-manager.txt').read_text()
     if tool == 'codex':
         command += ['-c', 'developer_instructions=' + json.dumps(instructions)]

@@ -19,6 +19,7 @@ RUN groupmod -o -g "$FEN_AGENT_GID" -n "$AGENT" node \
     && usermod -u "$FEN_AGENT_UID" -g "$AGENT" -l "$AGENT" -d "/home/$AGENT" -m node \
     && mkdir -p /workspace && chown "$FEN_AGENT_UID:$FEN_AGENT_GID" /workspace \
     && if [ "$AGENT" = codex ]; then npm install -g "@openai/codex@$CLI_VERSION"; \
+       elif [ "$AGENT" = opencode ]; then npm install -g "opencode-ai@$CLI_VERSION"; \
        elif [ "$AGENT" = antigravity ]; then \
          case "$TARGETARCH" in \
            arm64) url="$AGY_URL_ARM64" sum="$AGY_SHA512_ARM64" ;; \

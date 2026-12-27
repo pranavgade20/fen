@@ -10,7 +10,7 @@ Common fields:
 | `time` | Unix timestamp, seconds with fractional precision |
 | `flow_id` | mitmproxy flow ID; joins request, response and completion events |
 | `run_id` | Unique invocation ID; `null` for shared services or unknown clients |
-| `tool` | `codex` or `claude`; `null` for shared services |
+| `tool` | `codex`, `claude`, `opencode` or `antigravity`; `null` for shared services |
 | `role` | `agent`, `browser`, `service`, or null |
 | `source` | Source container IP |
 | `event` | Event type |
@@ -62,7 +62,7 @@ on the host's registered runs. `kill` stops the launcher before removing the
 agent and browser, while preserving saved MCP results. `stop` remains available for
 existing administrative scripts.
 
-`fen manage codex|claude` grants read/write access to all Fen runs for the
+`fen manage codex|claude|opencode` grants read/write access to all Fen runs for the
 configured operator account. Its `fen_agents` MCP has exactly two tools:
 `read` (omit `run_id` to list agents, otherwise capture terminal text) and
 `write` (paste text and submit Enter). The container's `fen read` and `fen write`

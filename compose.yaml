@@ -338,6 +338,46 @@ services:
     mem_limit: 4g
     cpus: 2
 
+  # OpenCode, for models such as Kimi: sign in to a provider with `fen run opencode auth login`.
+  opencode:
+    <<: *agent
+    profiles: [runs]
+    image: opencode-sandbox:fen
+    build:
+      context: ./images
+      dockerfile: agent.Dockerfile
+      # fen build sets FEN_OPENCODE_VERSION to the latest release; the default applies when npm is unreachable.
+      args: {<<: *agent-build, AGENT: opencode, CLI_VERSION: "${FEN_OPENCODE_VERSION:-1.19.6}"}
+    networks:
+      mcp: {ipv4_address: "${FEN_AGENT_IP:-172.30.90.20}"}
+    environment:
+      <<: [*proxy, *terminal]
+      HOME: /home/opencode
+      FEN_RUN_ID: ${FEN_RUN_ID:-unregistered}
+      # Present while an ssh:NAME capability is granted.
+      SSH_AUTH_SOCK: /run/fen/ssh-agent.sock
+    volumes:
+      # Persistent home shared by every run; see the codex service. ~/.config/opencode lives there.
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.fen-home
+        target: /home/opencode
+        bind: {create_host_path: false}
+      # Provider logins (auth.json) and sessions.
+      - type: bind
+        source: ${FEN_HOME:-/home/agent}/.opencode-docker
+        target: /home/opencode/.local/share/opencode
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${FEN_WORKSPACE:-.}
+        target: /workspace
+        bind: {create_host_path: false}
+      - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/config:/run/fen:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/management:/run/fen-management:ro
+      - ${FEN_RUN_DIR:-/var/lib/fen/unregistered}/approval:/run/fen-approval:ro
+    mem_limit: 4g
+    cpus: 2
+
   browser:
     <<: *restricted
     profiles: [runs]

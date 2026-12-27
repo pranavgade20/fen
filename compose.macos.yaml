@@ -17,6 +17,7 @@ services:
   codex: *sockets
   claude: *sockets
   antigravity: *sockets
+  opencode: *sockets
 
   vm:
     profiles: [tools]

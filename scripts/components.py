@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-AGENTS = {"codex": "Codex", "claude": "Claude Code", "antigravity": "Antigravity"}
+AGENTS = {"codex": "Codex", "claude": "Claude Code", "opencode": "OpenCode", "antigravity": "Antigravity"}
 INTEGRATIONS = json.loads((Path(__file__).resolve().parents[1] / "integrations/catalog.json").read_text())
 COMPONENTS = AGENTS | {key: item["label"] for key, item in INTEGRATIONS.items()}
 DEFAULTS = [*AGENTS, *(key for key, item in INTEGRATIONS.items() if item.get("default"))]

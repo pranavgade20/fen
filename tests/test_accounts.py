@@ -64,8 +64,9 @@ class AccountTests(unittest.TestCase):
             self.assertEqual(os.spawnv(os.P_WAIT, sys.executable, [sys.executable, "-c", code, str(self.home)]), 0)
         home = self.home / ".fen-home"
         self.assertEqual(home.stat().st_mode & 0o777, 0o700)
-        for name in (".claude", ".claude-shared", ".codex", ".npm", ".gemini"):
+        for name in (".claude", ".claude-shared", ".codex", ".npm", ".gemini", ".local/share/opencode"):
             self.assertTrue((home / name).is_dir())
+        self.assertTrue((self.home / ".opencode-docker").is_dir())
         self.assertTrue((home / ".claude.json").is_file())
         with self.assertRaises(ValueError):
             fen.validate_workspace(home, self.home, os.getuid())
@@ -89,6 +90,17 @@ class AccountTests(unittest.TestCase):
                                   workspace_pin=None, workspace=None, command=[])
         with self.assertRaises(ValueError):
             fen.run_agent(args)
+
+    def test_opencode_runs_and_manages(self):
+        with patch.object(fen.os, "geteuid", return_value=1000), \
+                patch.object(fen, "start_session", return_value=0) as start:
+            fen.main(["run", "--detach", "opencode", "run", "hi"])
+            self.assertEqual((start.call_args.args[0].tool, start.call_args.args[0].command), ("opencode", ["run", "hi"]))
+            fen.main(["manage", "--detach", "opencode"])
+            self.assertEqual(start.call_args.args[0].tool, "opencode")
+        (self.home / ".opencode-docker").mkdir(exist_ok=True)
+        with self.assertRaises(ValueError):
+            fen.validate_workspace(self.home / ".opencode-docker", self.home, os.getuid())
 
     def test_detached_sessions_keep_the_account(self):
         args = argparse.Namespace(action="run", tool="claude", workspace=Path("/tmp/a project"), command=[], detach=True, account="U123")

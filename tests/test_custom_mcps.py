@@ -328,9 +328,19 @@ class ManagerTests(unittest.TestCase):
                 servers = (json.loads((directory / file).read_text())['mcpServers'] if file.endswith('json')
                            else tomllib.loads((directory / file).read_text())['mcp_servers'])
                 self.assertEqual(servers['fen_agents']['args'][-1], '--manage')
+            opencode = json.loads((directory / 'opencode.json').read_text())
+            self.assertEqual(opencode['mcp']['fen_agents']['command'][-1], '--manage')
+            self.assertEqual(opencode['instructions'], ['/usr/local/share/fen-manager.txt'])
+            self.assertEqual(opencode['permission'], 'allow')
             record['manager'] = False
             fen.write_client_config(record)
             self.assertNotIn('fen_agents', json.loads((directory / 'mcp.json').read_text())['mcpServers'])
+            opencode = json.loads((directory / 'opencode.json').read_text())
+            self.assertNotIn('fen_agents', opencode['mcp'])
+            self.assertNotIn('instructions', opencode)
+            # Ungranted MCPs stay listed but disabled, as in mcp.toml.
+            self.assertEqual(opencode['mcp']['gmail'], {'type': 'local', 'enabled': False,
+                                                        'command': ['python3', '/usr/local/lib/fen/mcp_http.py', 'gmail']})
 
 
 if __name__ == '__main__':
