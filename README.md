@@ -6,6 +6,11 @@ If you want to use Fen from Slack, set up [Slack Bot for Fen](https://github.com
 Mention the bot to start a Claude Code session for that thread. You can reply
 and approve tool requests directly in Slack.
 
+![How Fen works. The controller starts a sandbox for each agent run and sets rules on a shared gateway. The gateway proxies web traffic, routes MCP calls to the browser and services, relays approved SSH connections, and logs requests and decisions.](docs/fen-architecture.png)
+
+By default, the sandbox can reach the internet only through the [gateway](#network-boundary).
+The browser and Fen’s containerized [MCP servers](#mcps) also use its proxy for outbound requests.
+
 ## Quick start
 
 On [Linux or macOS](#install-and-update), run this as your usual user.
