@@ -200,6 +200,37 @@ def fetch_source(source, selected=()):
         raise ValueError("Unrecognized install source; rerun ./install.sh from your Fen checkout")
 
 
+def stage_tree(source, staged, ignore=ignored):
+    shutil.copytree(source, staged, ignore=ignore)
+    for directory, _, files in os.walk(staged):
+        Path(directory).chmod(0o755)
+        for name in files:
+            path = Path(directory) / name
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+
+
+def complete_submodules(root, revision, selected):
+    """The previous installer may have staged an update without newly introduced submodules."""
+    missing = {name: key for name, key in SUBMODULES.items()
+               if key in selected and not (root / name / "package.json").is_file()}
+    if not missing:
+        return False
+    source = revision["source"]
+    with fetch_source(source, missing.values()) as path:
+        fresh = source_revision(path, source, missing.values())
+        if fresh.get("commit") != revision.get("commit"):
+            raise ValueError("Fen source changed during installation. Run fen update again.")
+        for name in missing:
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+                staged = Path(tmp) / "source"
+                stage_tree(path / name, staged)
+                staged.replace(target)  # Only replaces an empty or absent submodule directory.
+        revision.setdefault("submodules", {}).update(fresh.get("submodules", {}))
+    return True
+
+
 def sync_source(source, settings, selected=()):
     """Stage a complete snapshot before replacing installed source; keep host state."""
     protected = {"host.json", ".env", "state"}
@@ -217,15 +248,10 @@ def sync_source(source, settings, selected=()):
         protected.add(relative.parts[0])
     with tempfile.TemporaryDirectory(prefix=".fen-stage-", dir=INSTALL_ROOT.parent) as tmp:
         staged = Path(tmp) / "source"
-        shutil.copytree(source, staged, ignore=ignore)
+        stage_tree(source, staged, ignore)
         validate_source(staged, selected)
         if protected.intersection(p.name for p in staged.iterdir()):
             raise ValueError("Source files overlap the configured runtime state directory")
-        for directory, _, files in os.walk(staged):
-            Path(directory).chmod(0o755)
-            for name in files:
-                path = Path(directory) / name
-                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
         INSTALL_ROOT.mkdir(mode=0o755, exist_ok=True)
         if not MACOS:
             os.chown(INSTALL_ROOT, 0, 0)

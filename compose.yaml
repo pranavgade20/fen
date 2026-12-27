@@ -181,7 +181,7 @@ services:
     <<: *restricted
     profiles: [slack-user]
     image: fen-slack-user:local
-    build: {context: ./images, dockerfile: slack-user.Dockerfile}
+    build: {context: ./vendor/slack-user-mcp}
     restart: unless-stopped
     networks:
       mcp: {ipv4_address: "${FEN_PREFIX:-172.30.90}.7"}

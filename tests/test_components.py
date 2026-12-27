@@ -24,6 +24,12 @@ fen, install, catalog = map(module, ["fen", "install", "components"])
 
 
 class ComponentTests(unittest.TestCase):
+    def test_slack_user_read_methods_match_gateway_policy(self):
+        policy = ROOT / catalog.INTEGRATIONS["slack_user"]["source"] / "slack-reads.json"
+        if not (policy.parent / "package.json").exists():
+            self.skipTest("Slack User MCP submodule is not initialized")
+        self.assertCountEqual(json.loads(policy.read_text()), fen.SLACK_USER_READS)
+
     def test_numbered_menu_toggles_and_cancels(self):
         number = str(list(catalog.COMPONENTS).index("gmail") + 1)
         with patch.dict(os.environ, TERM="dumb"), patch("sys.stdout", io.StringIO()), \

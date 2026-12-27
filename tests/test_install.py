@@ -129,6 +129,7 @@ class InstallTests(unittest.TestCase):
             installer.install(self.args(components="codex,playwright", user="operator", state=str(self.base / "private")))
             self.assertEqual(installer.read_settings()["source"], installer.GITHUB)
             self.assertFalse((self.runtime / "vendor/gsuite-mcp").exists())
+            self.assertFalse((self.runtime / "vendor/slack-user-mcp").exists())
             self.commit("second")
             self.git("push", upstream, "main")
             (self.source / "version").write_text("uncommitted")
@@ -148,15 +149,47 @@ class InstallTests(unittest.TestCase):
             installer.prepare_source(self.source, ["codex", "gmail"])
         (self.source / ".git").mkdir()
 
-        def populate(*args):
-            self.assertEqual(args, ("-C", self.source, "submodule", "update", "--init", "--", "vendor/missive-mcp"))
-            module = self.source / "vendor/missive-mcp"
-            module.mkdir()
-            (module / "package.json").write_text("{}")
+        for component, directory in (("missive", "vendor/missive-mcp"), ("slack_user", "vendor/slack-user-mcp")):
+            def populate(*args):
+                self.assertEqual(args, ("-C", self.source, "submodule", "update", "--init", "--", directory))
+                module = self.source / directory
+                module.mkdir()
+                (module / "package.json").write_text("{}")
 
-        with patch.object(installer, "git_as_caller", side_effect=populate):
-            installer.prepare_source(self.source, ["claude", "missive"])
+            with patch.object(installer, "git_as_caller", side_effect=populate) as git:
+                installer.prepare_source(self.source, ["claude", component])
+                git.assert_called_once()
         self.assertFalse((self.source / "vendor/gsuite-mcp").exists())
+
+    def test_older_installer_can_upgrade_bundled_slack_user(self):
+        module = Path("vendor/slack-user-mcp")
+        (self.runtime / module).mkdir(parents=True)
+        (self.source / module / "node_modules").mkdir()
+        session = self.runtime / "state/services/slack-user/sessions/demo"
+        session.parent.mkdir(parents=True)
+        session.write_text("preserved")
+        self.init_git()
+        source = {"kind": "filesystem", "path": str(self.source)}
+        revision = installer.source_revision(self.source, source)
+        with patch.object(installer, "fetch_source") as fetch:
+            self.assertFalse(installer.complete_submodules(self.runtime, revision, ["codex"]))
+            fetch.assert_not_called()
+        selected = ["codex", "slack_user"]
+        self.assertTrue(installer.complete_submodules(self.runtime, revision, selected))
+        self.assertTrue((self.runtime / module / "package.json").is_file())
+        self.assertFalse((self.runtime / module / "node_modules").exists())
+        self.assertFalse((self.runtime / "vendor/gsuite-mcp").exists())
+        self.assertEqual(session.read_text(), "preserved")
+        self.assertFalse(installer.complete_submodules(self.runtime, revision, selected))
+
+    def test_upgrade_does_not_mix_different_fen_commits(self):
+        self.init_git()
+        source = {"kind": "git", "url": str(self.source), "ref": "main"}
+        revision = installer.source_revision(self.source, source)
+        self.commit("second")
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            installer.complete_submodules(self.runtime, revision, ["codex", "slack_user"])
+        self.assertFalse((self.runtime / "vendor/slack-user-mcp").exists())
 
     def test_interactive_selection_and_legacy_defaults(self):
         defaults = [*installer.CATALOG["AGENTS"], "playwright", "gmail"]

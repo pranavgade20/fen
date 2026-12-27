@@ -4,3 +4,6 @@
 [submodule "vendor/missive-mcp"]
 	path = vendor/missive-mcp
 	url = https://github.com/pranavgade20/missive-mcp.git
+[submodule "vendor/slack-user-mcp"]
+	path = vendor/slack-user-mcp
+	url = https://github.com/pranavgade20/slack-user-mcp.git

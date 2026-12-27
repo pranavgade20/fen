@@ -1781,6 +1781,11 @@ def init(args):
     if args.components is not None:
         # During an upgrade the previous installer passes its saved selection to the new controller.
         CFG["components"] = CATALOG["parse_components"](args.components, saved=True)
+        revision = load(VERSION, {})
+        if revision.get("source") and not (ROOT / ".git").exists():
+            installer = runpy.run_path(str(ROOT / "scripts/install.py"))
+            if installer["complete_submodules"](ROOT, revision, CFG["components"]):
+                atomic(VERSION, revision, 0o644)
     atomic(SETTINGS, CFG)
     # The interactive launcher runs unprivileged and cannot read host.json.
     atomic(ROOT / "components.json", CFG.get("components", list(CATALOG["COMPONENTS"])), 0o644)

@@ -20,6 +20,7 @@
   "slack_user": {
     "label": "Slack as you (web session, explicit per-run grant)",
     "service": "slack-user",
+    "source": "vendor/slack-user-mcp",
     "setup": "fen config slack_user --login",
     "address": 7,
     "domains": [

@@ -413,9 +413,9 @@ bash install.sh --components codex,playwright,slack_user
 bash install.sh --help        # List all component names and host options
 ```
 
-Select at least one agent. Fen fetches the Google Workspace (`gmail`) and
-Missive submodules only when selected. A recursive clone also works. Fen
-includes the Slack user integration. The Slack bot requires a separate
+Select at least one agent. Fen fetches the Google Workspace (`gmail`), Slack
+as you (`slack_user`) and Missive submodules only when selected. A recursive
+clone requires access to all three repositories. The Slack bot requires a separate
 `slack-mcp` checkout. The installer prints [setup instructions](#mcps) for the
 integrations you choose. Selecting an integration does not sign you in.
 
@@ -691,7 +691,9 @@ Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and 
 
 ### Reading Slack as you
 
-`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds this service from [its own source](images/slack-user.mjs). It connects directly to each workspace using a Slack web session. No Slack app installation or external checkout is required. It is read-only by default. The gateway blocks sending, scheduling and file sharing through `slack_user` even when drafts and private uploads are enabled.
+`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds the pinned [Slack User MCP](https://github.com/pranavgade20/slack-user-mcp) submodule. Selecting it requires Git access to that repository. When upgrading from the bundled service, `fen update` fetches this source and keeps your saved sessions.
+
+The service connects directly to each workspace using a Slack web session and requires no Slack app installation. It is read-only by default. The gateway blocks sending, scheduling and file sharing through `slack_user` even when drafts and private uploads are enabled.
 
 Grant it explicitly to one run at a time. One grant covers all configured workspaces. Use each tool's `workspace` argument to select one.
 
@@ -826,10 +828,13 @@ python3 -m unittest discover -s tests -p test_sessions.py -v
 python3 -m unittest discover -s tests -p test_install.py -v
 python3 -m unittest discover -s tests -p test_capabilities.py -k slack -v
 python3 -m unittest discover -s tests -p test_slack_files.py -v
-node --test tests/slack-session.test.mjs tests/slack-rich-text.test.mjs
+
+# Run the standalone Slack user tests with Node.js 24.
+git submodule update --init -- vendor/slack-user-mcp
+(cd vendor/slack-user-mcp && npm ci --ignore-scripts && npm test)
 
 # After fen build, exercise every Slack user tool offline.
-sudo docker run --rm -i --network none fen-slack-user:local node --input-type=module < tests/slack-image.mjs
+sudo docker run --rm -i --network none fen-slack-user:local node --input-type=module < vendor/slack-user-mcp/tests/slack-image.mjs
 
 # On an initialized Docker host:
 sudo docker run --rm --network none --entrypoint python \
