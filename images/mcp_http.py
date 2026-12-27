@@ -41,6 +41,13 @@ READ_FROM = {
                     'Do not also pass those arguments directly.'),
 }
 
+# Browser tools only: the gateway asks a person before any call that uses a browser secret, and shows this.
+REASON = {
+    'type': 'string',
+    'description': ('Fen: required when the call uses a browser secret (e.g. typing CODERBYTE_PASSWORD): '
+                    'which site and task the login is for. A person sees it and chooses Allow or Deny.'),
+}
+
 
 class Bridge:
     def __init__(self, name, token, host='gateway', port=8081, output=Path('/workspace/.fen/mcp-output'),
@@ -170,7 +177,8 @@ class Bridge:
                 schema = entry.get('inputSchema') or {'type': 'object'}
                 properties = schema.get('properties') or {}
                 # A tool's own argument of the same name is left to the tool.
-                added = {name: value for name, value in (('save_to', SAVE_TO), ('read_from', READ_FROM))
+                extra = (('reason', REASON),) if re.fullmatch(r'playwright(_\d+)?', self.name or '') else ()
+                added = {name: value for name, value in (('save_to', SAVE_TO), ('read_from', READ_FROM), *extra)
                          if name not in properties}
                 self.tools[entry.get('name')] = (properties, set(added))
                 schema = {**schema, 'properties': {**properties, **added}}

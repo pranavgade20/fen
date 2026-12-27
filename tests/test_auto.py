@@ -150,6 +150,45 @@ class HookTests(unittest.TestCase):
         self.assertEqual(decision, {"behavior": "deny", "message": "Approver unavailable: timed out"})
 
 
+class ScheduleToolTests(unittest.TestCase):
+    """The fen MCP's schedule tool (images/mcp.py) asks the approver over the hook's socket."""
+    def bridge(self, reply=None):
+        directory = Path(tempfile.mkdtemp(dir="/tmp"))
+        (directory / "client.json").write_text(json.dumps({"mcps": [], "token": "t"}))
+        path = directory / "s.sock"
+        seen = approver(path, reply) if reply is not None else None
+        return runpy.run_path(str(ROOT / "images/mcp.py"))["Bridge"](directory / "client.json", approval=path), seen
+
+    def call(self, bridge, **arguments):
+        return bridge.handle({"method": "tools/call", "params": {"name": "schedule", "arguments": arguments}})
+
+    def test_only_runs_with_an_approver_get_the_tool(self):
+        bridge, _ = self.bridge()
+        self.assertEqual([tool["name"] for tool in bridge.handle({"method": "tools/list"})["tools"]], ["list_tools", "call_tool"])
+        with self.assertRaisesRegex(ValueError, "Unknown tool"):
+            self.call(bridge, prompt="x", at="2026-12-22T15:00:00+00:00")
+        bridge, _ = self.bridge({"ok": True, "result": {"behavior": "deny"}})
+        self.assertEqual(bridge.handle({"method": "tools/list"})["tools"][-1]["name"], "schedule")
+
+    def test_reports_the_schedule_the_approver_saved(self):
+        saved = {"id": 7, "prompt": "Check the PR", "at": "2026-12-22T15:00:00+00:00", "next_run": "2026-12-22T15:00:00.000Z"}
+        bridge, seen = self.bridge({"ok": True, "result": {"behavior": "allow", "updatedInput": saved}})
+        result = self.call(bridge, prompt="Check the PR", at="2026-12-22T15:00:00+00:00")
+        self.assertEqual(json.loads(result["content"][0]["text"].removeprefix("Scheduled: ")), saved)
+        self.assertEqual(seen["request"], {"tool_name": "mcp__fen__schedule", "mcp_server": "fen", "permission_mode": "schedule",
+                                           "tool_input": {"prompt": "Check the PR", "at": "2026-12-22T15:00:00+00:00"}})
+        # The host accepts exactly these fields from the container (approver_decision).
+        self.assertFalse(set(seen["request"]) - {"tool_name", "tool_input", "mcp_server", "session_id", "cwd", "permission_mode"})
+
+    def test_denials_errors_and_approvers_without_scheduling_schedule_nothing(self):
+        for reply, message in (({"ok": True, "result": {"behavior": "deny", "message": "Too often"}}, "Not scheduled: Too often"),
+                               ({"ok": False, "error": "Approver unavailable: timed out"}, "Not scheduled: Approver unavailable"),
+                               ({"ok": True, "result": {"behavior": "allow"}}, "does not keep schedules")):
+            bridge, _ = self.bridge(reply)
+            with self.assertRaisesRegex(ValueError, message):
+                self.call(bridge, prompt="x", every="daily", time="09:00", timezone="Europe/London")
+
+
 class FlagTests(unittest.TestCase):
     def test_detached_sessions_keep_auto_and_approver(self):
         args = argparse.Namespace(action="run", tool="claude", workspace=Path("/tmp/p"), command=[], detach=True,

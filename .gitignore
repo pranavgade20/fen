@@ -26,3 +26,4 @@ token.json
 oauth-client.json
 /version.json
 /components.json
+browser.env

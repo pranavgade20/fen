@@ -1,5 +1,6 @@
 import argparse
 from contextlib import contextmanager, redirect_stdout
+import hashlib
 import http.server
 import importlib.util
 import io
@@ -376,12 +377,18 @@ module['main']()
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'SETTINGS', Path(tmp) / 'host.json'), \
                 patch.object(fen, 'CFG', {}), patch.object(fen, 'STATE', None), patch.object(os, 'umask'), \
                 patch.object(os, 'geteuid', return_value=1000 if fen.MACOS else 0), \
+                patch.object(fen, 'VERSION', Path(tmp) / 'version.json'), patch.object(fen, 'chown'), \
+                patch.object(fen, 'image_ids', return_value={}) as images, \
                 patch.object(fen, 'latest_cli_versions', return_value={}), patch.object(fen, 'compose') as compose:
-            fen.SETTINGS.write_text(json.dumps({'state': tmp}))
+            fen.SETTINGS.write_text(json.dumps({'state': tmp, 'components': ['codex', 'slack_user', 'slack']}))
+            compose.return_value.stdout = 'fen-gateway:local\ncodex-sandbox:fen\nfen-slack-user:local\n'
             fen.main(['build'])
-            self.assertIn('slack-user', compose.call_args.args)
-            self.assertNotIn('slack', compose.call_args.args)
-            self.assertNotIn('*', compose.call_args.args)
+            build, listing = compose.call_args_list
+            services = ['gateway', 'codex', *(['vm'] if fen.MACOS else []), 'slack-user']
+            self.assertEqual(build.args, ('build', *services))
+            self.assertEqual(listing.args, ('config', '--images', *services))
+            images.assert_called_once_with(sorted(compose.return_value.stdout.split()))
+            self.assertIn('built_at', json.loads((Path(tmp) / 'config/version.json').read_text()))
 
     def test_slack_user_needs_only_sessions_and_is_never_granted_by_default(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'STATE', Path(tmp)), \
@@ -535,6 +542,43 @@ module['main']()
             self.assertTrue(servers['playwright']['enabled'])
             self.assertFalse(servers['gmail']['enabled'])
             self.assertFalse(servers['airtable']['enabled'])
+
+
+class VersionTests(unittest.TestCase):
+    def test_report_flags_containers_on_an_older_image_and_agents_get_no_paths(self):
+        info = {"source": {"kind": "filesystem", "path": "/home/op/fen"}, "commit": "a" * 40, "branch": "main",
+                "commit_date": "2026-12-21T10:00:00Z", "subject": "Merge", "dirty": False,
+                "upstream": {"name": "origin/main", "head": "b" * 40, "state": "behind"},
+                "submodules": {"vendor/gsuite-mcp": {"commit": "c" * 40, "matches_recorded": True}},
+                "installed_at": "2026-12-21T10:01:00Z", "built_at": "2026-12-21T10:05:00Z"}
+        current = {"fen-gateway:local": {"id": "sha256:" + "1" * 64, "created": "2026-12-21T10:04:00Z"},
+                   "fen-browser:local": {"id": "sha256:" + "2" * 64, "created": "2026-12-21T10:04:30Z"}}
+        containers = [{"name": "fen-gateway-1", "image": "fen-gateway:local", "image_id": "sha256:" + "9" * 64,
+                       "started": "2026-12-18T09:00:00Z"},
+                      {"name": "fen-browser-x", "image": "fen-browser:local", "image_id": "sha256:" + "2" * 64,
+                       "started": "2026-12-21T11:00:00Z"}]
+        text = "\n".join(fen.version_report(info, current, containers))
+        self.assertIn("aaaaaaaaaaaa on main", text)
+        self.assertIn("origin/main at bbbbbbbbbbbb: behind", text)
+        self.assertIn("Warning: fen-gateway-1", text)
+        self.assertNotIn("Warning: fen-browser-x", text)
+        self.assertIn("not recorded", "\n".join(fen.version_report({}, {}, [])))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "version.json"
+            path.write_text(json.dumps(info))
+            with patch.object(fen, "VERSION", path):
+                self.assertNotIn("source", fen.agent_version())
+                self.assertEqual(fen.agent_version()["commit"], "a" * 40)
+                root = Path(tmp) / "root"
+                (root / "gateway").mkdir(parents=True)
+                (root / "gateway/gateway.py").write_text("code")
+                with patch.object(fen, "ROOT", root), patch.object(fen, "STATE", Path(tmp) / "state"), \
+                        patch.object(fen, "chown"):
+                    fen.publish_version()
+                published = json.loads((Path(tmp) / "state/config/version.json").read_text())
+                self.assertEqual(published["commit"], "a" * 40)
+                self.assertNotIn("source", published)
+                self.assertEqual(published["gateway_code"], {"gateway.py": hashlib.sha256(b"code").hexdigest()})
 
 
 class ListingTests(unittest.TestCase):

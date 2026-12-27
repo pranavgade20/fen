@@ -65,7 +65,9 @@ class ComponentTests(unittest.TestCase):
             self.assertTrue((Path(tmp) / catalog.INTEGRATIONS["missive"]["credential"]).exists())
             with self.assertRaisesRegex(ValueError, "fen update --select"):
                 fen.require_component("claude")
-            fen.up()
+            with patch.object(fen, "chown"):
+                fen.up()
+            self.assertTrue((Path(tmp) / "config/version.json").is_file())
             self.assertIn("missive", compose.call_args_list[0].args)
             self.assertIn("gmail", compose.call_args.args)
             self.assertNotIn("missive", compose.call_args.args)

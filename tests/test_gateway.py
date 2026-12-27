@@ -8,6 +8,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
+from urllib.parse import quote_plus
 
 os.environ['GATEWAY_TESTING']='1'
 spec=importlib.util.spec_from_file_location('gateway',Path(__file__).parents[1]/'gateway/gateway.py')
@@ -439,6 +440,75 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             f = await self.mcp_call(body)
             self.assertIsNone(f.response)
         self.assertEqual(self.asked, [])
+
+    async def browser_call(self, arguments, name='browser_type'):
+        (self.g.secrets / 'browser.env').write_text("# Coderbyte\nCODERBYTE_PASSWORD='p@ss w0rd'\n")
+        f = self.flow('/mcp/playwright')
+        f.request.content = json.dumps({'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+                                        'params': {'name': name, 'arguments': arguments}}).encode()
+        await self.g.requestheaders(f)
+        self.assertFalse(f.request.stream)
+        await self.g.request(f)
+        return f
+
+    async def test_browser_secret_needs_a_reason_then_approval_then_gets_the_value(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'allow'}})
+        f = await self.browser_call({'element': 'Password', 'ref': 'e9', 'text': 'CODERBYTE_PASSWORD'})
+        self.assertIn('reason', json.loads(f.response.content)['result']['content'][0]['text'])
+        self.assertEqual(self.asked, [])
+        f = await self.browser_call({'element': 'Password', 'ref': 'e9', 'text': 'CODERBYTE_PASSWORD',
+                                     'reason': 'Coderbyte login to fetch submissions'})
+        self.assertIsNone(f.response)
+        self.assertEqual(json.loads(f.request.content)['params']['arguments'],
+                         {'element': 'Password', 'ref': 'e9', 'text': 'p@ss w0rd'})
+        self.assertEqual(self.asked[0]['permission_mode'], 'browser_secret')
+        self.assertEqual(self.asked[0]['tool_input']['reason'], 'Coderbyte login to fetch submissions')
+        self.assertEqual(self.asked[0]['tool_input']['text'], 'CODERBYTE_PASSWORD')
+        self.assertNotIn('p@ss', self.output.getvalue())
+
+    async def test_denied_or_code_tools_never_get_the_value(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'deny', 'message': 'No.'}})
+        f = await self.browser_call({'text': 'CODERBYTE_PASSWORD', 'reason': 'x'})
+        self.assertIn('No.', json.loads(f.response.content)['result']['content'][0]['text'])
+        f = await self.browser_call({'code': 'async () => "CODERBYTE_PASSWORD"', 'reason': 'x'}, name='browser_run_code_unsafe')
+        self.assertIn('only be typed', json.loads(f.response.content)['result']['content'][0]['text'])
+        self.assertEqual(len(self.asked), 1)
+
+    async def test_browser_calls_without_secrets_pass_and_lose_reason(self):
+        await self.confirm_setup({'ok': True, 'result': {'behavior': 'deny'}})
+        f = await self.browser_call({'url': 'https://example.com', 'reason': 'just looking'}, name='browser_navigate')
+        self.assertIsNone(f.response)
+        self.assertEqual(json.loads(f.request.content)['params']['arguments'], {'url': 'https://example.com'})
+        self.assertEqual(self.asked, [])
+
+    def test_browser_responses_redact_values_even_split_or_encoded(self):
+        value = "p@ss w0rd'"
+        code = "fill('" + value.replace("'", "\\'") + "')"  # how Playwright echoes code
+        body = json.dumps({'code': code, 'text': value, 'form': 'pw=' + quote_plus(value)}).encode()
+        stream = self.g.redactor({'CODERBYTE_PASSWORD': value})
+        cut = body.index(b'w0rd')  # a value split across two chunks
+        out = stream(body[:cut]) + stream(body[cut:]) + stream(b'')
+        self.assertNotIn(b'p@ss', out)
+        self.assertNotIn(b'p%40ss', out)
+        self.assertEqual(out.count(b'<secret>CODERBYTE_PASSWORD</secret>'), 3)
+
+    async def test_version_reports_installed_commit_and_whether_this_process_runs_it(self):
+        self.g.version_file = Path(self.temp.name) / 'version.json'
+        f = self.flow('/version'); f.request.method = 'GET'
+        await self.g.requestheaders(f)
+        self.assertIsNone(json.loads(f.response.content)['gateway']['runs_installed_code'])
+        self.g.version_file.write_text(json.dumps({'commit': 'a' * 40, 'gateway_code': dict(self.g.code)}))
+        f = self.flow('/version'); f.request.method = 'GET'
+        await self.g.requestheaders(f)
+        body = json.loads(f.response.content)
+        self.assertEqual((body['installed'], body['gateway']['runs_installed_code']), ({'commit': 'a' * 40}, True))
+        self.g.version_file.write_text(json.dumps({'commit': 'b' * 40, 'gateway_code': {'gateway.py': 'other'}}))
+        f = self.flow('/version'); f.request.method = 'GET'
+        await self.g.requestheaders(f)
+        self.assertFalse(json.loads(f.response.content)['gateway']['runs_installed_code'])
+        f = self.flow('/version'); f.request.headers['authorization'] = 'Bearer wrong'
+        await self.g.requestheaders(f)
+        self.assertEqual(f.response.status_code, 401)
 
     async def test_routes_without_confirm_tools_still_stream(self):
         f = self.flow('/mcp/gmail')

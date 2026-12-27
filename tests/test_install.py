@@ -102,6 +102,8 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(any(argv[-1] == "build" for argv in invocations))
             self.assertTrue(any(argv[-1] == "up" for argv in invocations))
         self.assertFalse((self.runtime / "removed.py").exists())
+        self.assertEqual(json.loads((self.runtime / "version.json").read_text())["source"],
+                         {"kind": "filesystem", "path": str(self.source)})
         self.assertEqual((self.runtime / "uncommitted.py").read_text(), "new code")
         self.assertEqual((self.runtime / "scripts/fen.py").read_text(), "edited code")
         self.assertEqual((self.runtime / ".env").read_text(), "private env")
@@ -187,7 +189,7 @@ class InstallTests(unittest.TestCase):
     def test_source_copy_excludes_secrets_git_caches_and_symlinks(self):
         for name in (".git/config", ".env", "host.json", "state/secret", "node_modules/cache",
                      "__pycache__/cache.pyc", "nested/.env", "temp/session.har", "trace.har",
-                     ".fen/mcp-output/private", ".env.local", "events.jsonl", "token.json", "tls.key"):
+                     ".fen/mcp-output/private", ".env.local", "browser.env", "events.jsonl", "token.json", "tls.key"):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("do not install")
@@ -199,7 +201,7 @@ class InstallTests(unittest.TestCase):
         installer.sync_source(self.source, {"state": str(state)})
         self.assertEqual((state / "secret").read_text(), "keep")
         for name in (".git", ".env", "state", "node_modules", "__pycache__", "nested/.env", "link",
-                     "temp", "trace.har", ".fen", ".env.local", "events.jsonl", "token.json", "tls.key"):
+                     "temp", "trace.har", ".fen", ".env.local", "browser.env", "events.jsonl", "token.json", "tls.key"):
             self.assertFalse((self.runtime / name).exists(), name)
         self.assertEqual((self.runtime / "install.sh").stat().st_mode & 0o7777, 0o755)
         self.assertEqual((self.runtime / "scripts/fen.py").stat().st_mode & 0o7777, 0o644)
@@ -286,6 +288,44 @@ class InstallTests(unittest.TestCase):
         self.git("config", "user.name", "Fen tests")
         self.git("config", "user.email", "fen@example.invalid")
         self.commit("first")
+
+    def test_revision_only_lists_selected_submodules_and_keeps_the_full_commit(self):
+        def git(argv, **kwargs):
+            output = {"rev-parse": "1" * 40 if argv[-1] == "HEAD" else "",
+                      "submodule": f" {'a' * 40} vendor/gsuite-mcp (main)\n+{'b' * 40} vendor/missive-mcp\n"}
+            return subprocess.CompletedProcess(argv, 0, output.get(argv[3], ""))
+
+        with patch.object(installer.subprocess, "run", side_effect=git):
+            info = installer.source_revision(self.source, {"kind": "filesystem"}, ["codex", "gmail"])
+        self.assertEqual(info["submodules"], {
+            "vendor/gsuite-mcp": {"commit": "a" * 40, "matches_recorded": True}})
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required")
+    def test_source_revision_records_commit_and_warns_when_the_checkout_was_not_pulled(self):
+        self.init_git()
+        remote = self.base / "remote.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.source), str(remote)], check=True)
+        self.git("remote", "add", "origin", remote)
+        self.git("fetch", "-q", "origin")
+        self.git("branch", "-q", "--set-upstream-to=origin/main")
+        source = {"kind": "filesystem", "path": str(self.source)}
+        info = installer.source_revision(self.source, source)
+        self.assertEqual(info["commit"], self.git("rev-parse", "HEAD"))
+        self.assertEqual((info["branch"], info["dirty"], info["upstream"]["state"]), ("main", False, "up to date"))
+        self.assertEqual(installer.describe_revision(info)[1:], [])
+        # Someone else pushes; this checkout neither fetches nor pulls.
+        other = self.base / "other"
+        subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+        for args in (("config", "user.name", "x"), ("config", "user.email", "x@example.invalid"),
+                     ("commit", "-q", "--allow-empty", "-m", "pushed elsewhere"), ("push", "-q")):
+            subprocess.run(["git", "-C", str(other), *args], check=True)
+        (self.source / "version").write_text("local edit")
+        info = installer.source_revision(self.source, source)
+        self.assertEqual((info["dirty"], info["upstream"]["state"]), (True, "behind"))
+        lines = installer.describe_revision(info)
+        self.assertIn("uncommitted changes", lines[0])
+        self.assertIn("git pull", lines[1])
+        self.assertNotIn("commit", installer.source_revision(self.base, source))  # not a checkout
 
     @unittest.skipUnless(shutil.which("git"), "Git is required")
     def test_failed_git_fetch_preserves_install_and_recorded_source(self):

@@ -419,10 +419,31 @@ includes the Slack user integration. The Slack bot requires a separate
 `slack-mcp` checkout. The installer prints [setup instructions](#mcps) for the
 integrations you choose. Selecting an integration does not sign you in.
 
+Run `fen version` to see the installed commit, selected submodule revisions,
+build time and containers still using older images. Use `fen version --json`
+for the raw record. The installer checks the source's upstream with
+`git ls-remote` and warns when a local checkout is behind.
+
+Agents can read the version from the start of their run in
+`/run/fen/version.json`, which omits host paths and source URLs. They can also
+ask the gateway for its current version using their run key.
+
+```sh
+curl -s --noproxy gateway http://gateway:8081/version \
+  -H "X-Agent-Key: $(python3 -c 'import json; print(json.load(open("/run/fen/client.json"))["token"])')"
+```
+
+The gateway reports the installed commit, install and build times, its start
+time and the SHA-256 hashes of its code. If `runs_installed_code` is `false`,
+run `fen up` to refresh the gateway. A `null` value means the expected code
+hashes haven't been published yet. Both `fen build` and `fen up` publish them
+in `$FEN_STATE/config/version.json`.
+
 From any directory on the host, use the following commands.
 
 ```sh
 fen config                       # Show saved choices and host settings
+fen version                      # Show installed revision and build details
 fen update                       # Keep the current selection
 fen update --select              # Reopen the checklist
 fen update --components codex,playwright,gmail  # Replace the entire selection
@@ -489,6 +510,8 @@ Claude runs skip permission checks by default (the container is the boundary). `
 ```sh
 fen run --auto --approver /run/agi/approve.sock --account alice claude -p "..."
 ```
+
+Runs with an approver can also propose work for later: the `fen` MCP gains a `schedule` tool (a prompt, and either one date-time or a daily, weekday or weekly time). Fen passes the proposal to the approver, which asks its person, keeps the schedule and starts the later run itself; see [scheduling through the approver](docs/events-and-control.md#scheduling-through-the-approver).
 
 To keep several Claude accounts on one host, give a run an account name. Only that account's credentials and `.claude.json` are separate (in `~/.fen-accounts/NAME/`); every other `~/.claude` entry (memory, transcripts, settings, skills, plugins) links to the shared `~/.claude-docker`, so runs on different accounts share them. Entries created later only by an account run stay with that account.
 
@@ -613,6 +636,10 @@ fen config share_browser true        # Change it
 ```
 
 An integration can supply its own [setup script](docs/development.md#integration-setup-scripts). Fen passes the remaining arguments and the terminal through to it.
+
+### Browser logins
+
+For sites an agent has to log in to, put the password in `$FEN_STATE/secrets/browser.env` (dotenv, e.g. `CODERBYTE_PASSWORD=...`). Only the gateway reads it; browsers and agents never get the file. To log in, the agent calls `browser_type` (or `browser_fill_form`) with the secret's **name** as the text and a `reason` (which site and task). The gateway asks the run's approver (Slack Allow/Deny), and only on Allow does it put the value into that one call. It also replaces the value (raw, JSON-, JS- and URL-encoded) with `<secret>NAME</secret>` in every browser response, so echoed code and page content don't return it to the agent. After an approved login the value is in that page until it navigates away, so code the agent runs there could read it; that is the accepted exposure for the approved session. See [browser secrets](docs/events-and-control.md#browser-secrets). Changes to the file apply to the next call.
 
 ### Sharing one browser
 

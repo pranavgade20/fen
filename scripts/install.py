@@ -25,13 +25,98 @@ INSTALL_ROOT = Path.home() / ".fen/app" if MACOS else Path("/opt/fen")
 DEFAULT_STATE = str(Path.home() / ".fen/state") if MACOS else "/var/lib/fen"
 PYTHON = sys.executable if MACOS else "/usr/bin/python3"
 EXCLUDED = {".git", ".env", "host.json", "state", ".venv", "__pycache__",
-            "node_modules", "dist", ".DS_Store", "temp", "tmp", ".fen", "token.json", "oauth-client.json"}
+            "node_modules", "dist", ".DS_Store", "temp", "tmp", ".fen", "browser.env", "token.json", "oauth-client.json"}
 EXCLUDED_SUFFIXES = (".pyc", ".tar.gz", ".har", ".har.gz", ".log", ".jsonl", ".pem", ".key", ".p12")
 SUBMODULES = {item["source"]: name for name, item in CATALOG["INTEGRATIONS"].items() if "source" in item}
 
 
 def command(*args, **kwargs):
     return subprocess.run(list(map(str, args)), check=True, **kwargs)
+
+
+def as_caller(tmp=None):
+    """Command prefix and environment that run Git as the administrator who invoked sudo, with their credentials."""
+    caller = os.environ.get("SUDO_USER")
+    if MACOS or not caller or caller == "root":
+        return [], dict(os.environ)
+    user = pwd.getpwnam(caller)
+    if tmp:
+        os.chown(tmp, user.pw_uid, user.pw_gid)
+    return ["runuser", "-u", caller, "--"], dict(os.environ, HOME=user.pw_dir)
+
+
+def source_revision(path, source, selected=None):
+    """What is being installed: the source's commit, local changes, submodules, and whether its upstream has moved.
+
+    Read-only: nothing is fetched or changed. The upstream check asks the remote for its branch head with
+    `git ls-remote`, so a filesystem checkout that was not pulled shows up as behind.
+    """
+    prefix, env = as_caller()
+    def git(*args, timeout=20):
+        try:
+            result = subprocess.run([*prefix, "git", "-C", str(path), *args],
+                                    capture_output=True, text=True, env=env, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return result.stdout.rstrip("\n") if result.returncode == 0 else None
+    info = {"source": {key: source[key] for key in ("kind", "path", "url", "ref") if key in source},
+            "installed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    commit = git("rev-parse", "HEAD")
+    if not commit:
+        return info  # not a Git checkout
+    info |= {"commit": commit, "commit_date": git("log", "-1", "--format=%cI"),
+             "subject": git("log", "-1", "--format=%s"), "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+             "dirty": bool(git("status", "--porcelain", "--untracked-files=no"))}
+    submodules = {}
+    for line in (git("submodule", "status", "--recursive") or "").splitlines():
+        # The first column is a status marker, including a space for a clean checkout.
+        if line.startswith("-"):
+            continue  # Not initialized.
+        parts = line[1:].split()
+        if len(parts) >= 2:
+            if selected is not None and parts[1] in SUBMODULES and SUBMODULES[parts[1]] not in selected:
+                continue
+            # A leading + means the checked-out submodule commit differs from the one this commit records.
+            submodules[parts[1]] = {"commit": parts[0], "matches_recorded": line[0] == " "}
+    info["submodules"] = submodules
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    remote = upstream and git("config", "branch." + info["branch"] + ".remote")
+    merge = upstream and git("config", "branch." + info["branch"] + ".merge")
+    if remote and merge:
+        line = git("ls-remote", remote, merge, timeout=30)
+        head = line.split()[0] if line else None
+        if head is None:
+            state = "unknown (remote unreachable)"
+        elif head == commit:
+            state = "up to date"
+        elif git("cat-file", "-e", head + "^{commit}") is None:
+            state = "behind"  # the remote has a commit this checkout hasn't fetched
+        elif git("merge-base", "--is-ancestor", head, commit) is not None:
+            state = "ahead"
+        elif git("merge-base", "--is-ancestor", commit, head) is not None:
+            state = "behind"
+        else:
+            state = "diverged"
+        info["upstream"] = {"name": upstream, "head": head, "state": state}
+    return info
+
+
+def describe_revision(info):
+    """One or two lines for the installer's output; a warning when the source isn't what the remote has."""
+    if "commit" not in info:
+        return ["Source is not a Git checkout; no commit recorded."]
+    lines = [f"Source commit {info['commit'][:12]} on {info['branch']} ({info['commit_date']}): {info['subject']}"
+             + (" + uncommitted changes" if info["dirty"] else "")]
+    upstream = info.get("upstream") or {}
+    if upstream.get("state") in ("behind", "diverged"):
+        where = info["source"].get("path") or info["source"].get("url") or "the source"
+        lines.append(f"Warning: {upstream['name']} is at {upstream['head'][:12]}, so this source is {upstream['state']}."
+                     f" Did you mean to git pull in {where} first?")
+    for name, sub in info.get("submodules", {}).items():
+        if not sub["matches_recorded"]:
+            lines.append(f"Warning: submodule {name} is at {sub['commit'][:12]}, not the commit the source records"
+                         " (run git submodule update?)")
+    return lines
 
 
 def read_settings():
@@ -75,15 +160,7 @@ def ignored(directory, names):
 
 
 def git_as_caller(*args, tmp=None, **kw):
-    prefix = []
-    env = dict(os.environ)
-    caller = os.environ.get("SUDO_USER")
-    if not MACOS and caller and caller != "root":
-        user = pwd.getpwnam(caller)
-        if tmp:
-            os.chown(tmp, user.pw_uid, user.pw_gid)
-        prefix = ["runuser", "-u", caller, "--"]
-        env["HOME"] = user.pw_dir
+    prefix, env = as_caller(tmp)
     return command(*prefix, "git", *args, env=env, **kw)
 
 
@@ -243,7 +320,13 @@ def install(args):
         install_linux(operator)
     print("Installing Fen from " + source.get("path", source.get("url", "")), flush=True)
     with fetch_source(source, selected) as path:
+        revision = source_revision(path, source, selected)
         sync_source(path, settings | {"state": flags[flags.index("--state") + 1]}, selected)
+    for line in describe_revision(revision):
+        print(line, flush=True)
+    # fen version reads this; fen build adds the build time and image IDs.
+    (INSTALL_ROOT / "version.json").write_text(json.dumps(revision, indent=2) + "\n")
+    (INSTALL_ROOT / "version.json").chmod(0o644)
     controller = [PYTHON, "-I", INSTALL_ROOT / "scripts/fen.py"]
     command(*controller, "init", *flags)
     settings = read_settings()

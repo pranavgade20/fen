@@ -18,3 +18,4 @@ state
 **/*.p12
 **/token.json
 **/oauth-client.json
+**/browser.env

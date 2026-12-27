@@ -226,3 +226,47 @@ On `allow` the call is forwarded unchanged (`updatedInput` is ignored). On `deny
 a timeout (about an hour), a non-JSON body or a JSON-RPC batch containing such a call, the MCP never receives it: the
 agent gets a tool error (or HTTP 400). Each decision is logged as an `mcp_confirmation` event with the run, MCP, tool and
 outcome.
+
+### Browser secrets
+
+`$FEN_STATE/secrets/browser.env` (dotenv, in the gateway's `/secrets`) holds passwords for browser logins. Browsers and agents
+can't read it. The gateway buffers every browser (`playwright`, `playwright_N`) `tools/call`, removes the optional
+`reason` argument (the agent's bridge adds it to every browser tool), and looks for secret **names** in the arguments:
+
+* Only `browser_type` (`text`) and `browser_fill_form` (a field's `value`) may use a secret. Any other tool that mentions
+  a name is refused with a tool error.
+* Without a non-empty `reason`, the call is refused with a tool error asking for one.
+* Otherwise the approver is asked with `"permission_mode": "browser_secret"` and `tool_input` =
+  `{"reason", "secrets_used", ...the arguments}`, which still hold the name, not the value. On allow, the gateway replaces
+  a `text` or field `value` that is exactly a secret's name with the value and forwards the call. On deny, no approver,
+  or a timeout, the browser never receives the call. The event is logged as `mcp_confirmation` with `secrets` (names).
+
+Browser responses are streamed through a filter that replaces each value (raw, JSON-escaped, JS single-quote-escaped and
+URL-encoded) with `<secret>NAME</secret>`, holding back a short tail so a value split across chunks is still caught;
+`accept-encoding` is dropped on browser requests so responses stay uncompressed. The threat model is accidental or
+prompt-injected disclosure outside an approved login: once a login is allowed the value is in the page, and code the agent
+runs there (`browser_evaluate`, `browser_run_code_unsafe`) could read or transform it until the page moves on.
+
+## Scheduling through the approver
+
+Runs with an approver get a `schedule` tool on the `fen` MCP (`images/mcp.py`), so an agent can propose a task for a
+later run: `prompt`, plus either `at` (one ISO 8601 date-time with an offset) or `every` (`daily`, `weekdays`, `weekly`)
+with `time`, `timezone` and, for weekly, `weekday`. Fen keeps no schedule and starts nothing by itself. The tool sends
+the proposal over the hook's socket as a permission request, and whoever approves it owns the timer and the later run:
+
+```json
+{"type": "permission_request", "run_id": "20261020-120000-example", "tool_name": "mcp__fen__schedule", "mcp_server": "fen",
+ "permission_mode": "schedule", "tool_input": {"prompt": "Check that PR 12 merged", "at": "2026-12-22T15:00:00+00:00"}}
+```
+
+```json
+{"behavior": "allow", "updatedInput": {"id": 7, "prompt": "Check that PR 12 merged", "at": "2026-12-22T15:00:00+00:00"}}
+{"behavior": "deny", "message": "at is in the past"}
+```
+
+An approver that takes the schedule on validates it, asks its person, saves it and answers `allow` with what it saved as
+`updatedInput`; the agent sees that as the tool's result. `allow` without `updatedInput` means the approver knows
+nothing about scheduling, and the tool reports that nothing was scheduled. Only requests with
+`"permission_mode": "schedule"` are proposals: Claude's own auto-mode prompt about calling the tool arrives first with
+its usual mode, and an approver can allow that one without asking, since the tool then asks itself. The call waits as
+long as any permission prompt (about an hour). Runs without an approver are not offered the tool.
