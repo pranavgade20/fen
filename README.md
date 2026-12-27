@@ -2,7 +2,7 @@
 
 Disposable Claude Code, Codex, OpenCode and Antigravity CLI containers, with an optional browser per run and a shared, audited HTTP(S) gateway.
 
-If you want to use Fen from Slack, see [AGI Bot in aisb-bots](https://github.com/AI-Security-Bootcamp/aisb-bots#agi-bot).
+If you want to use Fen from Slack, set up [Slack Bot for Fen](https://github.com/pranavgade20/slack-bot).
 Mention the bot to start a Claude Code session for that thread. You can reply
 and approve tool requests directly in Slack.
 
@@ -420,8 +420,8 @@ bash install.sh --help        # List all component names and host options
 Select at least one agent. Fen fetches the Google Workspace (`gmail`), Slack
 as you (`slack_user`) and Missive submodules only when selected. A recursive
 clone fetches all three. To give agents access to Slack through a bot token,
-use the separate [slack-mcp](https://github.com/AI-Security-Bootcamp/aisb-bots/tree/main/slack-mcp)
-checkout. The installer prints [setup instructions](#mcps) for the
+use the [slack-mcp directory](https://github.com/pranavgade20/slack-bot/tree/main/slack-mcp)
+in the Slack Bot checkout. The installer prints [setup instructions](#mcps) for the
 integrations you choose. Selecting an integration does not sign you in.
 
 Run `fen version` to see the installed commit, selected submodule revisions,
@@ -680,7 +680,7 @@ sudo fen import-google /secure/path/google
 # Pipe values; do not put tokens in command arguments or tracked files.
 sudo fen secret missive-token < /secure/path/missive-token
 # Optional Slack bot
-sudo fen config slack_mcp_source /path/to/slack-mcp
+sudo fen config slack_mcp_source /path/to/slack-bot/slack-mcp
 sudo fen build
 sudo fen secret slack-token < /secure/path/slack-bot-token   # xoxb- bot token
 sudo fen secret airtable-token < /secure/path/airtable-token
