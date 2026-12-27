@@ -2,6 +2,10 @@
 
 Disposable Claude Code, Codex, OpenCode and Antigravity CLI containers, with an optional browser per run and a shared, audited HTTP(S) gateway.
 
+If you want to use Fen from Slack, see [AGI Bot in aisb-bots](https://github.com/AI-Security-Bootcamp/aisb-bots#agi-bot).
+Mention the bot to start a Claude Code session for that thread. You can reply
+and approve tool requests directly in Slack.
+
 ## Quick start
 
 On [Linux or macOS](#install-and-update), run this as your usual user.
@@ -415,8 +419,9 @@ bash install.sh --help        # List all component names and host options
 
 Select at least one agent. Fen fetches the Google Workspace (`gmail`), Slack
 as you (`slack_user`) and Missive submodules only when selected. A recursive
-clone requires access to all three repositories. The Slack bot requires a separate
-`slack-mcp` checkout. The installer prints [setup instructions](#mcps) for the
+clone fetches all three. To give agents access to Slack through a bot token,
+use the separate [slack-mcp](https://github.com/AI-Security-Bootcamp/aisb-bots/tree/main/slack-mcp)
+checkout. The installer prints [setup instructions](#mcps) for the
 integrations you choose. Selecting an integration does not sign you in.
 
 Run `fen version` to see the installed commit, selected submodule revisions,
@@ -691,7 +696,7 @@ Gmail draft/label operations, Docs/Sheets editing, Google Forms (read forms and 
 
 ### Reading Slack as you
 
-`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds the pinned [Slack User MCP](https://github.com/pranavgade20/slack-user-mcp) submodule. Selecting it requires Git access to that repository. When upgrading from the bundled service, `fen update` fetches this source and keeps your saved sessions.
+`slack_user` reads your channels, DMs, group DMs and search results. DMs appear as `@Person` in `list_channels`. Fen builds the pinned [Slack User MCP](https://github.com/pranavgade20/slack-user-mcp) submodule. When upgrading from the bundled service, `fen update` fetches this source and keeps your saved sessions.
 
 The service connects directly to each workspace using a Slack web session and requires no Slack app installation. It is read-only by default. The gateway blocks sending, scheduling and file sharing through `slack_user` even when drafts and private uploads are enabled.
 
