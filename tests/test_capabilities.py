@@ -373,6 +373,13 @@ module['main']()
             with patch.dict(fen.CFG, egress_prefix='172.30.91'):
                 self.assertIn('172.30.90.6', fen.firewall_text())
 
+    def test_missive_label_creation_waits_for_confirmation(self):
+        with patch.object(fen, 'CFG', {'prefix': '172.30.90'}), patch.object(fen, 'installed', lambda name: name == 'missive'):
+            _, routes = fen.integration_routes()
+        self.assertEqual(routes['missive']['confirm_tools'], ['create_shared_labels'])
+        # The flag may only be on together with the confirmation above.
+        self.assertIn('MISSIVE_ENABLE_LABEL_CREATION: "true"', (Path(fen.__file__).parents[1] / 'compose.yaml').read_text())
+
     def test_slack_user_build_without_bot_source(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(fen, 'SETTINGS', Path(tmp) / 'host.json'), \
                 patch.object(fen, 'CFG', {}), patch.object(fen, 'STATE', None), patch.object(os, 'umask'), \

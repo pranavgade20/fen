@@ -131,6 +131,7 @@ services:
       MISSIVE_TOKEN_FILE: /credentials/token
       MISSIVE_ENABLE_DRAFTS: "true"
       MISSIVE_ENABLE_LABELS: "true"
+      MISSIVE_ENABLE_LABEL_CREATION: "true"  # only behind the gateway's confirm_tools (scripts/fen.py)
       MISSIVE_ENABLE_SEND: "false"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
