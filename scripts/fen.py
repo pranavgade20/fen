@@ -1534,6 +1534,8 @@ def integration_routes():
         # Write approvals remain mandatory regardless of the component selection.
         if name == "gmail":
             route["confirm_tools"] = ["drive_trash_file", "drive_trash_files"]
+        elif name == "missive":
+            route["confirm_tools"] = ["create_shared_labels"]
         elif name == "slack":
             route["confirm_tools"] = SLACK_WRITE_TOOLS
         elif name == "slack_user":

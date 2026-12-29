@@ -214,7 +214,7 @@ allowed request.
 
 ## MCP tool confirmation
 
-A route in `gateway.json` can list `confirm_tools` (set in `scripts/fen.py`; currently `gmail`: `drive_trash_file` and `drive_trash_files`; `slack`: every write tool, i.e. `post_message`, `add_reaction`, `add_reactions`, `upload_file`, `create_channel`, `set_channel_details` and `invite_to_channel`).
+A route in `gateway.json` can list `confirm_tools` (set in `scripts/fen.py`; currently `gmail`: `drive_trash_file` and `drive_trash_files`; `missive`: `create_shared_labels`; `slack`: every write tool, i.e. `post_message`, `add_reaction`, `add_reactions`, `upload_file`, `create_channel`, `set_channel_details` and `invite_to_channel`).
 For those tools the gateway buffers the JSON-RPC body and, before forwarding a `tools/call` (and before adding the MCP's
 credential), asks the run's approver through a second per-run socket the launcher serves at
 `$FEN_STATE/approvals/<run_id>.sock` (mounted read-only into the gateway at `/approvals`). The request uses the same
