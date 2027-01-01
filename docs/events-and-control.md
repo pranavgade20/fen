@@ -251,7 +251,8 @@ runs there (`browser_evaluate`, `browser_run_code_unsafe`) could read or transfo
 
 Runs with an approver get a `schedule` tool on the `fen` MCP (`images/mcp.py`), so an agent can propose a task for a
 later run: `prompt`, plus either `at` (one ISO 8601 date-time with an offset) or `every` (`daily`, `weekdays`, `weekly`)
-with `time`, `timezone` and, for weekly, `weekday`. Fen keeps no schedule and starts nothing by itself. The tool sends
+with `time`, `timezone` and, for weekly, `weekday`. A repeating task may also give `until` (its last date,
+`YYYY-MM-DD` in `timezone`) or `times` (how many runs) so that it ends by itself. Fen keeps no schedule and starts nothing by itself. The tool sends
 the proposal over the hook's socket as a permission request, and whoever approves it owns the timer and the later run:
 
 ```json
