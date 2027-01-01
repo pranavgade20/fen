@@ -153,11 +153,21 @@ to read that call's captured payload; IDs cannot specify arbitrary paths and
 symlink capture files/directories are rejected. Only that exact collector invocation is added to the
 operator's passwordless sudo commands; the UI has no command execution controls.
 
-The reader tails the two newest daily JSONL files incrementally, starts within
-the last 2 MiB of each, and reads at most 4 MiB per refresh. Incomplete appended
-lines are retried; malformed or oversized lines are counted and skipped.
-Requests and lifecycle events are joined by `flow_id`, retaining at most 1,000
-flows. Completed HTTP responses do not overwrite denied/error states.
+For Summary and LLM Calls, the collector tails the two newest daily JSONL
+files starting within the last 2 MiB of each. It reads at most 4 MiB per
+refresh and retains up to 1,000 recent flows for these tabs.
+
+Opening Network sends a boolean history request over the existing pipe.
+Between snapshots the collector sends batches of network event fields,
+reading every daily JSONL file from the beginning and then following new
+appends. The unprivileged UI joins the batches in a private temporary SQLite
+database, searches the redacted metadata locally and fetches only the rows
+needed for display. The index lasts for the dashboard session. Search text
+stays in the UI and the collector accepts no file paths or SQL.
+
+Both readers retry incomplete appended lines and count and skip malformed
+or oversized lines. Requests and lifecycle events are joined by `flow_id`.
+Completed HTTP responses do not overwrite denied/error states.
 Successful CONNECT events are omitted from request tables to avoid counting
 TLS setup as another HTTP request; rejected CONNECTs remain visible.
 

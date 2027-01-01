@@ -351,8 +351,9 @@ The live terminal dashboard has three tabs:
 * **LLM Calls:** model-generation requests, with their agent, model, HTTP status,
   completion state, and server-reported input/output token counts. Health,
   authentication, model-listing, and token-counting requests are excluded.
-* **Network:** all recorded HTTP(S) requests, including inference, MCP, browser,
-  and shared-service traffic, plus denied connections.
+* **Network** shows the full history in the daily audit logs, newest first.
+  It includes HTTP(S), inference, MCP, browser and shared-service requests,
+  plus denied connections.
 
 Use **Tab** or **1/2/3** to switch tabs, **Up/Down** or **j/k** to select rows,
 and **Page Up/Down** to scroll. **Enter** opens request details; for model calls,
@@ -361,9 +362,20 @@ the server's full token-usage counters. On the Summary
 tab it filters calls to the selected agent. **a** returns to all agents,
 **Esc** closes details, and **q** quits. Quitting leaves agents running.
 
-Data refreshes every second. The dashboard retains up to 1,000 recent flows,
-initially reading the last 2 MiB of each of the two newest daily audit files.
-Counts describe that retained window, not lifetime totals. Streaming requests
+In **Network**, press **/**, type a search and press **Enter**. Search matches
+literal text regardless of case in URLs, methods, status, run and flow IDs,
+UTC timestamps (such as `2026-10-20`), headers and other request metadata.
+Redactions stay in place. Model payloads are excluded from search. **Esc**
+cancels editing or clears the applied search. Use **Home** for the newest
+match and **End** for the oldest. Search respects the selected agent.
+
+Opening Network builds a temporary index from all available daily audit files.
+While indexing, recent traffic stays visible and search results grow as
+older logs are processed. The index uses local temporary disk space and is
+removed on exit. New requests and status updates arrive every second.
+
+Summary and LLM Calls still cover up to 1,000 recent flows, starting with
+the last 2 MiB of each of the two newest daily files. Streaming requests
 remain marked as streaming until completion. Shared-service requests are
 identified as services when their originating agent is unknown.
 

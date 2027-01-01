@@ -144,6 +144,130 @@ class EventTests(unittest.TestCase):
         self.assertNotIn('bad-kind', flows.rows)
 
 
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.tail = dashboard.EventTail(self.root, full=True)
+        self.view = dashboard.Dashboard()
+        self.view.key(ord('3'))
+
+    def tearDown(self):
+        if self.view.history is not None:
+            self.view.history.db.close()
+
+    def refresh(self):
+        batches = 0
+        while True:
+            batch = dashboard.history_batch(self.tail)
+            self.view.update(batch)
+            batches += 1
+            if not batch['more']:
+                return batches
+            self.assertLess(batches, 100)
+
+    def search(self, query):
+        for key in ['/', '\x15', *query, '\n']:
+            self.assertTrue(self.view.key(key))
+        return [r['flow_id'] for r in self.view.rows()[:20]]
+
+    def test_entire_history_in_batches_across_days_and_live_appends(self):
+        first = self.root / '2026-10-17.jsonl'
+        append(first, event(flow_id='oldest', url='https://first.example/', headers=[['x-history', 'earliest']]))
+        append(self.root / '2026-10-18.jsonl', event(flow_id='second'))
+        log = self.root / '2026-10-19.jsonl'
+        with log.open('w') as stream:
+            for number in range(1200):
+                stream.write(json.dumps(event(flow_id=str(number), url=f'https://example.com/{number}',
+                                              headers=[['long', 'x' * 1800]])) + '\n')
+        self.assertGreater(log.stat().st_size, dashboard.READ_BYTES // 2)
+        append(log, event('response_headers', 'oldest', status=201, time=1700000100, url='https://first.example/'))
+        append(log, event('complete', 'oldest', status=201, time=1700000200, url='https://first.example/'))
+        self.assertGreater(self.refresh(), 1)
+        rows = self.view.rows()
+        self.assertEqual(len(rows), 1202)
+        self.assertEqual([r['flow_id'] for r in rows[:2]], ['1199', '1198'])
+        self.view.key(curses.KEY_END)
+        self.assertEqual(self.view.selected, 'oldest')
+        self.view.key(10)
+        self.assertEqual(self.view.detail, 'oldest')
+        oldest = self.view.history.get(self.view.detail)
+        self.assertEqual(dashboard.flow_status(oldest), '201 complete')
+        self.assertEqual(oldest['ended'] - oldest['time'], 200)
+        self.assertEqual(oldest['request_headers'], [['x-history', 'earliest']])
+        self.view.key(27)
+        self.assertEqual(dashboard.history_batch(self.tail)['history'], [])
+        append(self.root / '2026-10-20.jsonl', event(flow_id='live'))
+        self.refresh()
+        self.assertEqual(self.view.selection(rows), 1202)
+        self.view.key(curses.KEY_HOME)
+        self.assertEqual(self.view.rows()[0]['flow_id'], 'live')
+        self.assertEqual(self.search('EARLIEST'), ['oldest'])
+        self.assertEqual(self.search('example.com/0'), ['0'])
+
+    def test_search_combines_agent_and_text_and_updates_matches(self):
+        log = self.root / '2026-10-19.jsonl'
+        append(log, event(flow_id='old', url='https://host/QuÉry_%', headers=[['X-Token', '[REDACTED]']]))
+        append(log, event(flow_id='shared', url='https://host/quéryAB', run_id=None, role='service'))
+        self.refresh()
+        self.view.filter = RUN
+        self.assertEqual(self.search('quéry'), ['old'])
+        self.view.key(ord('a'))
+        self.assertEqual(len(self.view.rows()), 2)
+        self.assertEqual(self.search('_%'), ['old'])
+        self.assertEqual(self.search('REDACTED'), ['old'])
+        self.assertEqual(self.search('service'), ['shared'])
+        self.assertEqual(self.search('POST'), ['shared', 'old'])
+        self.assertEqual(self.search('2023-11-14'), ['shared', 'old'])
+        self.assertEqual(self.search('404 complete'), [])
+        append(log, event('complete', 'old', status=404))
+        self.refresh()
+        self.assertEqual(self.view.rows()[0]['flow_id'], 'old')
+        self.view.key(ord('/'))
+        self.view.key(curses.KEY_BACKSPACE)
+        self.view.key(ord('q'))
+        self.assertEqual(self.view.edit, '404 completq')
+        self.view.key(27)
+        self.assertEqual(self.view.search, '404 complete')
+        self.view.key(27)
+        self.assertEqual(self.view.search, '')
+        self.assertEqual(len(self.view.rows()), 2)
+
+    def test_history_skips_invalid_records_retries_appends_and_preserves_visibility(self):
+        log = self.root / '2026-10-19.jsonl'
+        log.write_bytes(b'bad json\n' + b'x' * (dashboard.MAX_LINE * 3) + b'\n')
+        append(log, event('connect', 'tls', host='example.com', port=443))
+        append(log, event('connect', 'blocked', host='blocked.example', port=443))
+        append(log, event('llm_start', 'ws', transport='websocket', call_id='turn'))
+        append(log, event('llm_update', 'ws', transport='websocket', call_id='turn'))
+        append(log, event('unrelated', 'other'))
+        with log.open('a') as stream:
+            stream.write(json.dumps(event(flow_id='partial', payload='private extra field')))
+        self.refresh()
+        self.assertEqual(self.view.history.skipped, 2)
+        self.assertEqual(len(self.view.rows()), 0)
+        with log.open('a') as stream:
+            stream.write('\n')
+        append(log, event('denied', 'blocked', reason='policy'))
+        append(log, event('complete', 'blocked', status=403))
+        batch = dashboard.history_batch(self.tail)
+        self.assertNotIn('payload', batch['history'][0])
+        self.view.update(batch)
+        self.assertEqual([r['flow_id'] for r in self.view.rows()[:]], ['partial', 'blocked'])
+        self.assertEqual(self.search('denied'), ['blocked'])
+        link = self.root / '2026-10-20.jsonl'
+        link.symlink_to(log)
+        append(log, event(flow_id='before-error'))
+        append(self.root / '2026-10-21.jsonl', event(flow_id='after-error'))
+        self.refresh()
+        self.assertIn('Incomplete network history', self.view.history.warning)
+        self.assertEqual(self.search('-error'), ['after-error', 'before-error'])
+        link.unlink()
+        self.refresh()
+        self.assertEqual(self.view.history.warning, '')
+
+
 class InterfaceTests(unittest.TestCase):
     def view(self):
         view = dashboard.Dashboard()
@@ -216,6 +340,9 @@ class InterfaceTests(unittest.TestCase):
             (root / 'registry.json').write_text(json.dumps({RUN: dict(run_id=RUN, tool='codex',
                 workspace='/projects/example', started=time.time(), manager=True, backend='tmux')}))
             log = events / '2026-10-20.jsonl'
+            append(events / '2026-10-01.jsonl', event(flow_id='old', method='GET', lane='network',
+                   url='https://example.com/archived', headers=[['x-history', 'earliest']]))
+            append(events / '2026-10-02.jsonl', event(flow_id='other', method='GET', url='https://other.example/'))
             append(log, event(time=time.time(), headers=[['authorization', '[REDACTED]']]))
             captures = events / 'llm'
             captures.mkdir()
@@ -263,7 +390,16 @@ else:
                 tmux('send-keys', '-t', 'dashboard', 'Escape', '3')
                 append(log, event(flow_id='network', time=time.time(), lane='network', method='GET',
                                   url='https://example.com/live-refresh'))
+                expect('Full network history')
                 expect('live-refresh')
+                tmux('send-keys', '-t', 'dashboard', '/', 'ARCHIVED', 'Enter')
+                output = expect('1/1')
+                self.assertIn('example.com/archived', output)
+                self.assertNotIn('live-refresh', output)
+                tmux('send-keys', '-t', 'dashboard', 'Enter')
+                expect('x-history: earliest')
+                tmux('send-keys', '-t', 'dashboard', 'Escape', 'Escape')
+                expect('1/4')
                 tmux('resize-window', '-t', 'dashboard', '-x', '40', '-y', '8')
                 expect('enlarge terminal')
                 tmux('resize-window', '-t', 'dashboard', '-x', '150', '-y', '28')
