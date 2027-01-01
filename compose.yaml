@@ -133,6 +133,10 @@ services:
       MISSIVE_ENABLE_LABELS: "true"
       MISSIVE_ENABLE_LABEL_CREATION: "true"  # only behind the gateway's confirm_tools (scripts/fen.py)
       MISSIVE_ENABLE_SEND: "false"
+      # Put every new draft in the shared team inbox, not the PAT owner's private mailbox
+      # (needs missive-mcp#2; ignored by older connector versions).
+      MISSIVE_DRAFT_ORGANIZATION: "${MISSIVE_DRAFT_ORGANIZATION:-01a01ab0-1b85-7349-b8cd-81180c989689}"
+      MISSIVE_DRAFT_TEAM: "${MISSIVE_DRAFT_TEAM:-01a01ab0-c5dd-7da8-8a0e-71c8b756b516}"
     volumes:
       - ${FEN_STATE:-/var/lib/fen}/trust:/trust:ro
       - ${FEN_STATE:-/var/lib/fen}/services/missive/tls:/tls:ro
